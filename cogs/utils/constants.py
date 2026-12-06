@@ -253,13 +253,20 @@ class DefaultSettings:
         return any(guild_settings.get(k) for k in cls.BYOK_KEY_COLUMNS)
 
     @classmethod
+    def is_byok_active(cls, guild_settings: dict) -> bool:
+        """Returns True if BYOK is enabled and at least one provider API key is stored."""
+        if not guild_settings:
+            return False
+        return bool(guild_settings.get("byok_enabled", cls.BYOK_ENABLED)) and cls.has_byok_keys(guild_settings)
+
+    @classmethod
     def get_max_chatbot_channels(cls, guild_settings: dict) -> int:
         """Returns the maximum allowed chatbot channels for the guild's plan."""
         if not guild_settings:
             return cls.FREE_MAX_CHATBOT_CHANNELS
         if guild_settings.get("is_premium"):
             return cls.PREMIUM_MAX_CHATBOT_CHANNELS
-        if cls.has_byok_keys(guild_settings):
+        if cls.is_byok_active(guild_settings):
             return cls.BYOK_MAX_CHATBOT_CHANNELS
         return cls.FREE_MAX_CHATBOT_CHANNELS
 

@@ -48,7 +48,7 @@ Limits below are the constants and branches in `DefaultSettings`, `check_ai_quot
 | **Vision** | Off | On | See the note under this table |
 | **Images** | 1 generation, then a 14-day wait from `last_image_ts` | 7 per week (`PREMIUM_IMAGE_GEN_LIMIT_WEEKLY`) | Not metered when the BYOK quota short-circuit applies |
 | **Custom instructions** | Ignored | `custom_prompt` is appended | Appended when the same BYOK short-circuit is true |
-| **Chatbot channels** | Up to 2 (`FREE_MAX_CHATBOT_CHANNELS`) | Up to 10 (`PREMIUM_MAX_CHATBOT_CHANNELS`) | Up to 10 (`BYOK_MAX_CHATBOT_CHANNELS`, when any BYOK key is stored) |
+| **Chatbot channels** | Up to 2 (`FREE_MAX_CHATBOT_CHANNELS`) | Up to 10 (`PREMIUM_MAX_CHATBOT_CHANNELS`) | Up to 10 (`BYOK_MAX_CHATBOT_CHANNELS`, when `byok_enabled` is on and any BYOK key is stored) |
 
 History depth and `enable_vision` use a different check than the quota short-circuit. In `/ask` and `on_message` they turn on when `is_premium` is set **or** `byok_gemini_key`, `byok_xai_key`, `byok_openai_key`, or `byok_anthropic_key` is non-empty. That check does not read `byok_enabled`, `byok_deepseek_key`, or `byok_glm_key`. A DeepSeek-only or GLM-only guild can be unmetered and still stay on the free history/vision limits.
 

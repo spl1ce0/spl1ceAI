@@ -19,18 +19,34 @@ def _make_text_channel(channel_id: int, name: str, category_name: str = "General
     ch = MagicMock(spec=discord.TextChannel)
     ch.id = channel_id
     ch.name = name
+    ch.type = discord.ChannelType.text
     ch.category = SimpleNamespace(name=category_name) if category_name else None
     return ch
 
 
-def _make_guild(guild_id: int, channels: list):
+def _make_thread(thread_id: int, name: str, parent_channel):
+    th = MagicMock(spec=discord.Thread)
+    th.id = thread_id
+    th.name = name
+    th.type = discord.ChannelType.public_thread
+    th.parent = parent_channel
+    th.parent_id = parent_channel.id
+    th.archived = False
+    return th
+
+
+def _make_guild(guild_id: int, channels: list, threads: list = None):
+    threads = threads or []
     guild = MagicMock(spec=discord.Guild)
     guild.id = guild_id
     guild.name = "Test Guild"
     guild.channels = channels
     guild.text_channels = channels
+    guild.threads = threads
     by_id = {ch.id: ch for ch in channels}
+    all_by_id = {**by_id, **{th.id: th for th in threads}}
     guild.get_channel.side_effect = lambda cid: by_id.get(cid)
+    guild.get_channel_or_thread.side_effect = lambda cid: all_by_id.get(cid)
     guild.me = SimpleNamespace(guild_permissions=SimpleNamespace(administrator=True))
     return guild
 
@@ -41,6 +57,8 @@ def _make_interaction(user_id: int = 999):
     interaction.response = MagicMock()
     interaction.response.edit_message = AsyncMock()
     interaction.response.defer = AsyncMock()
+    interaction.followup = MagicMock()
+    interaction.followup.send = AsyncMock()
     return interaction
 
 
@@ -65,8 +83,17 @@ class TestChatbotChannelHelpers(unittest.TestCase):
         premium = {**DefaultSettings.get_defaults_dict(), "is_premium": 1}
         self.assertEqual(DefaultSettings.get_max_chatbot_channels(premium), 10)
 
-        byok = {**DefaultSettings.get_defaults_dict(), "byok_gemini_key": "key-123"}
-        self.assertEqual(DefaultSettings.get_max_chatbot_channels(byok), 10)
+        # Stored BYOK key while byok_enabled is OFF must stay at Free limit (2)
+        byok_disabled = {**DefaultSettings.get_defaults_dict(), "byok_gemini_key": "key-123", "byok_enabled": 0}
+        self.assertEqual(DefaultSettings.get_max_chatbot_channels(byok_disabled), 2)
+
+        # byok_enabled ON without any stored key must also stay at Free limit (2)
+        byok_no_key = {**DefaultSettings.get_defaults_dict(), "byok_enabled": 1}
+        self.assertEqual(DefaultSettings.get_max_chatbot_channels(byok_no_key), 2)
+
+        # byok_enabled ON + stored key unlocks BYOK limit (10)
+        byok_active = {**DefaultSettings.get_defaults_dict(), "byok_gemini_key": "key-123", "byok_enabled": 1}
+        self.assertEqual(DefaultSettings.get_max_chatbot_channels(byok_active), 10)
 
     def test_active_channels_respects_toggle_and_downgrade_limit(self):
         settings = {
@@ -152,6 +179,26 @@ class TestAIMultiChannelTriggers(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(should_reply)
         self.assertFalse(is_cbc)
 
+    async def test_get_chat_history_supports_threads(self):
+        parent = _make_text_channel(100, "general")
+        thread = _make_thread(9001, "ai-help", parent)
+        msg_obj = MagicMock(spec=discord.Message)
+        msg_obj.created_at = discord.utils.utcnow()
+        msg_obj.author = MagicMock(spec=discord.Member)
+        msg_obj.reference = None
+
+        async def _fake_history(limit=10):
+            yield msg_obj
+
+        thread.history = _fake_history
+        guild = _make_guild(12345, [parent], threads=[thread])
+        thread.guild = guild
+        cog = self._make_cog({})
+        ctx = SimpleNamespace(channel=thread, guild=guild)
+
+        history = await cog._get_chat_history(ctx, thread.id, 10)
+        self.assertEqual(history, [msg_obj])
+
 
 class TestChatbotChannelsSettingsUI(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -166,7 +213,8 @@ class TestChatbotChannelsSettingsUI(unittest.IsolatedAsyncioTestCase):
         settings = await self.db_manager.get_guild_settings(self.guild_id)
 
         self.channels = [_make_text_channel(200 + i, f"chat-{i}") for i in range(12)]
-        self.guild = _make_guild(self.guild_id, self.channels)
+        self.threads = [_make_thread(5001, "ai-thread", self.channels[0])]
+        self.guild = _make_guild(self.guild_id, self.channels, threads=self.threads)
         self.bot = SimpleNamespace(
             db_manager=self.db_manager,
             settings_cache={self.guild_id: settings},
@@ -195,51 +243,63 @@ class TestChatbotChannelsSettingsUI(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(buttons["Add Channel"].disabled)
         self.assertNotIn("Remove Channel", buttons)
 
-        # 2. Click Add Channel -> 1 select menu appears + Remove Channel appears + Add Channel stays
+        # 2. Click Add Channel -> 1 native ChannelSelect appears + Remove Channel appears + Add Channel stays
         await view.add_cbc_slot(_make_interaction())
         selects = _collect_items(view, CBCSelect)
         self.assertEqual(len(selects), 1)
-        self.assertEqual(selects[0].placeholder, "Select ChatBot channel...")
+        self.assertIsInstance(selects[0], discord.ui.ChannelSelect)
+        self.assertEqual(
+            selects[0].channel_types,
+            [discord.ChannelType.text, discord.ChannelType.public_thread, discord.ChannelType.private_thread],
+        )
+        self.assertEqual(selects[0].placeholder, "Select a channel or thread...")
         buttons = {b.label: b for b in _collect_items(view, discord.ui.Button) if b.label}
         self.assertIn("Add Channel", buttons)
         self.assertFalse(buttons["Add Channel"].disabled)
         self.assertIn("Remove Channel", buttons)
 
-        # 3. Pick channel 200 in slot 0 -> persisted to DB and cache
+        # 3. Pick channel 200 in slot 0 -> persisted to DB and cache, and default_values set
         await view.update_cbc_slot(_make_interaction(), 0, 200)
         self.assertEqual(self.bot.settings_cache[self.guild_id]["cbc_channels"], [200])
         self.assertEqual(await self.db_manager.get_chatbot_channels(self.guild_id), [200])
+        selects = _collect_items(view, CBCSelect)
+        self.assertEqual(selects[0].default_values[0].id, 200)
 
-        # 4. Click Add Channel again -> 2nd select appears, excludes 200, and Free limit (2) disables Add
+        # 4. Click Add Channel again -> 2nd native ChannelSelect appears, and Free limit (2) disables Add
         await view.add_cbc_slot(_make_interaction())
         selects = _collect_items(view, CBCSelect)
         self.assertEqual(len(selects), 2)
-        slot2_option_values = [opt.value for opt in selects[1].options]
-        self.assertNotIn("200", slot2_option_values)
         buttons = {b.label: b for b in _collect_items(view, discord.ui.Button) if b.label}
         self.assertTrue(buttons["Add Channel"].disabled)
 
-        # 5. Pick channel 201 in slot 1 -> both saved
-        await view.update_cbc_slot(_make_interaction(), 1, 201)
-        self.assertEqual(self.bot.settings_cache[self.guild_id]["cbc_channels"], [200, 201])
+        # 4b. Picking duplicate channel 200 in slot 1 is rejected cleanly with ephemeral notice
+        dup_interaction = _make_interaction()
+        await view.update_cbc_slot(dup_interaction, 1, 200)
+        dup_interaction.followup.send.assert_awaited_once()
+        self.assertEqual(self.bot.settings_cache[self.guild_id]["cbc_channels"], [200])
 
-        # 6. Click Remove Channel with 2 configured channels -> shows CBCRemoveSelect
+        # 5. Pick thread 5001 in slot 1 -> both text channel and thread saved
+        await view.update_cbc_slot(_make_interaction(), 1, 5001)
+        self.assertEqual(self.bot.settings_cache[self.guild_id]["cbc_channels"], [200, 5001])
+
+        # 6. Click Remove Channel with 2 configured entries -> shows CBCRemoveSelect with thread label
         await view.begin_or_execute_cbc_remove(_make_interaction())
         remove_selects = _collect_items(view, CBCRemoveSelect)
         self.assertEqual(len(remove_selects), 1)
+        self.assertEqual(remove_selects[0].options[1].label, "🧵 ai-thread")
 
-        # 7. Remove slot 0 (#chat-0) -> keeps slot 1 (#chat-1) and re-enables Add Channel
+        # 7. Remove slot 0 (#chat-0) -> keeps slot 1 (thread 5001) and re-enables Add Channel
         await view.remove_cbc_slot(_make_interaction(), 0)
-        self.assertEqual(self.bot.settings_cache[self.guild_id]["cbc_channels"], [201])
-        self.assertEqual(await self.db_manager.get_chatbot_channels(self.guild_id), [201])
+        self.assertEqual(self.bot.settings_cache[self.guild_id]["cbc_channels"], [5001])
+        self.assertEqual(await self.db_manager.get_chatbot_channels(self.guild_id), [5001])
         self.assertEqual(len(_collect_items(view, CBCSelect)), 1)
         buttons = {b.label: b for b in _collect_items(view, discord.ui.Button) if b.label}
         self.assertFalse(buttons["Add Channel"].disabled)
 
-        # 8. Toggle OFF preserves [201], toggle ON restores it
+        # 8. Toggle OFF preserves [5001], toggle ON restores it
         await view.toggle_cbc(_make_interaction())
         self.assertEqual(self.bot.settings_cache[self.guild_id]["cbc_enabled"], 0)
-        self.assertEqual(self.bot.settings_cache[self.guild_id]["cbc_channels"], [201])
+        self.assertEqual(self.bot.settings_cache[self.guild_id]["cbc_channels"], [5001])
         self.assertEqual(len(_collect_items(view, CBCSelect)), 0)
 
         await view.toggle_cbc(_make_interaction())
@@ -287,7 +347,8 @@ class TestDashboardAPIMultiChannel(unittest.IsolatedAsyncioTestCase):
         await self.db_manager.initialize_default_guild_settings(self.guild_id)
         settings = await self.db_manager.get_guild_settings(self.guild_id)
         channels = [_make_text_channel(300 + i, f"chan-{i}") for i in range(4)]
-        self.guild = _make_guild(self.guild_id, channels)
+        threads = [_make_thread(6001, "bot-thread", channels[0])]
+        self.guild = _make_guild(self.guild_id, channels, threads=threads)
         self.bot = SimpleNamespace(
             db_manager=self.db_manager,
             settings_cache={self.guild_id: settings},
@@ -325,11 +386,14 @@ class TestDashboardAPIMultiChannel(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(save_resp.status, 200)
 
             get_resp = await dashboard_api.handle_get_guild_settings(self._make_request())
-            data = json.loads(get_resp.text)["settings"]
+            body = json.loads(get_resp.text)
+            data = body["settings"]
             self.assertTrue(data["cbc_enabled"])
             self.assertEqual(data["cbc_channels"], ["300", "301"])
             self.assertEqual(data["cbc_channel"], "300")
             self.assertEqual(data["max_chatbot_channels"], 2)
+            self.assertEqual(len(body["threads"]), 1)
+            self.assertEqual(body["threads"][0]["id"], "6001")
 
             # Reject >2 channels on Free plan
             overflow_resp = await dashboard_api.handle_save_guild_settings(

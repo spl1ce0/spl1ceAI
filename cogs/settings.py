@@ -3,7 +3,7 @@ from cogs.utils.constants import Emojis, DefaultSettings
 from discord import ui
 from discord.ext import commands
 import logging
-from typing import Dict, List, Optional, Set
+from typing import List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -169,8 +169,14 @@ class BYOKModal(ui.Modal, title="Link Custom API Keys"):
 # --- CHANNEL SELECTS ---
 # =========================================================================
 
-class CBCSelect(ui.Select):
-    PAGE_SIZE = 21
+class CBCSelect(ui.ChannelSelect):
+    """Native searchable Discord channel/thread picker for a single chatbot channel slot."""
+
+    ALLOWED_CHANNEL_TYPES = [
+        discord.ChannelType.text,
+        discord.ChannelType.public_thread,
+        discord.ChannelType.private_thread,
+    ]
 
     def __init__(
         self,
@@ -178,102 +184,38 @@ class CBCSelect(ui.Select):
         bot,
         slot_index: int = 0,
         selected_id: Optional[int] = None,
-        excluded_ids: Optional[Set[int]] = None,
-        page: int = 0,
     ):
         self.guild = guild
         self.bot = bot
         self.slot_index = slot_index
         self.selected_id = selected_id
-        excluded = set(excluded_ids or ())
 
-        text_channels = [
-            ch for ch in guild.channels
-            if isinstance(ch, discord.TextChannel) and (ch.id == selected_id or ch.id not in excluded)
-        ]
-        total_channels = len(text_channels)
-        max_page = max(0, (total_channels - 1) // self.PAGE_SIZE) if total_channels else 0
-        self.page = max(0, min(page, max_page))
-        start_idx = self.page * self.PAGE_SIZE
-        end_idx = start_idx + self.PAGE_SIZE
-        page_channels = text_channels[start_idx:end_idx]
-
-        selected_ch = guild.get_channel(selected_id) if selected_id else None
-        if selected_ch:
-            placeholder = f"#{selected_ch.name}"[:100]
-        elif selected_id:
-            placeholder = f"#deleted-channel ({selected_id})"[:100]
-        else:
-            placeholder = "Select ChatBot channel..."
-
-        total_pages = ((total_channels - 1) // self.PAGE_SIZE) + 1 if total_channels else 1
-        options = []
-        if self.page > 0:
-            options.append(discord.SelectOption(
-                label=f"< Previous ({self.page}/{total_pages})",
-                value="action_prev_page",
-                description="View previous page"
-            ))
-
-        has_selected_on_page = any(ch.id == selected_id for ch in page_channels)
-        if selected_ch and not has_selected_on_page:
-            cat_name = selected_ch.category.name[:90] if selected_ch.category else "No Category"
-            options.append(discord.SelectOption(
-                label=f"#{selected_ch.name}"[:100],
-                value=str(selected_ch.id),
-                default=True,
-                description=f"Current • {cat_name}"[:100]
-            ))
-
-        for ch in page_channels:
-            is_default = (ch.id == selected_id)
-            category_name = ch.category.name[:100] if ch.category else "No Category"
-            options.append(discord.SelectOption(
-                label=f"#{ch.name}"[:100],
-                value=str(ch.id),
-                default=is_default,
-                description=category_name
-            ))
-
-        if end_idx < total_channels:
-            options.append(discord.SelectOption(
-                label=f"Next > ({self.page + 2}/{total_pages})",
-                value="action_next_page",
-                description="View next page"
-            ))
-
-        if not options:
-            options.append(discord.SelectOption(label="No text channels available", value="none"))
+        defaults = (
+            [discord.SelectDefaultValue(id=selected_id, type=discord.SelectDefaultValueType.channel)]
+            if selected_id is not None
+            else discord.utils.MISSING
+        )
 
         super().__init__(
-            placeholder=placeholder,
-            options=options,
+            placeholder="Select a channel or thread...",
+            channel_types=self.ALLOWED_CHANNEL_TYPES,
+            min_values=1,
+            max_values=1,
+            default_values=defaults,
             custom_id=f"cbc_select_{slot_index}",
         )
 
     async def callback(self, interaction: discord.Interaction):
-        selected_val = self.values[0]
-
-        if selected_val == "action_prev_page":
-            self.view.cbc_pages[self.slot_index] = max(0, self.page - 1)
-            self.view.render_cbc_settings()
-            await interaction.response.edit_message(view=self.view)
-            return
-        elif selected_val == "action_next_page":
-            self.view.cbc_pages[self.slot_index] = self.page + 1
-            self.view.render_cbc_settings()
-            await interaction.response.edit_message(view=self.view)
-            return
-
-        if selected_val == "none":
+        if not self.values:
             await interaction.response.defer()
             return
-
-        await self.view.update_cbc_slot(interaction, self.slot_index, int(selected_val), page=self.page)
+        selected = self.values[0]
+        selected_id = int(getattr(selected, "id", selected))
+        await self.view.update_cbc_slot(interaction, self.slot_index, selected_id)
 
 
 class CBCRemoveSelect(ui.Select):
-    """Select menu shown when removing one of multiple configured chatbot channels."""
+    """Select menu shown when removing one of multiple configured chatbot channels or threads."""
 
     def __init__(self, guild: discord.Guild, slots: List[Optional[int]]):
         self.guild = guild
@@ -283,21 +225,35 @@ class CBCRemoveSelect(ui.Select):
                 label = f"Slot #{idx + 1} (Unselected)"
                 desc = "Remove this empty channel slot"
             else:
-                ch = guild.get_channel(ch_id)
-                if ch:
+                ch = (
+                    guild.get_channel_or_thread(ch_id)
+                    if hasattr(guild, "get_channel_or_thread")
+                    else guild.get_channel(ch_id)
+                )
+                if ch is None:
+                    ch = guild.get_channel(ch_id)
+                if ch is not None and (
+                    isinstance(ch, discord.Thread)
+                    or getattr(ch, "type", None) in (discord.ChannelType.public_thread, discord.ChannelType.private_thread)
+                ):
+                    label = f"🧵 {ch.name}"[:100]
+                    parent = getattr(ch, "parent", None)
+                    parent_label = f"#{parent.name}" if parent else "Thread"
+                    desc = f"Slot #{idx + 1} • {parent_label}"[:100]
+                elif ch is not None:
                     label = f"#{ch.name}"[:100]
                     cat = ch.category.name[:90] if getattr(ch, "category", None) else "No Category"
                     desc = f"Slot #{idx + 1} • {cat}"[:100]
                 else:
-                    label = f"Deleted Channel ({ch_id})"[:100]
-                    desc = f"Slot #{idx + 1} • Channel no longer exists"
+                    label = f"Archived / Deleted ({ch_id})"[:100]
+                    desc = f"Slot #{idx + 1} • Thread archived or channel deleted"
             options.append(discord.SelectOption(label=label, value=str(idx), description=desc))
 
         if not options:
             options.append(discord.SelectOption(label="No channels to remove", value="none"))
 
         super().__init__(
-            placeholder="Select a channel to remove...",
+            placeholder="Select a channel or thread to remove...",
             options=options,
             custom_id="cbc_remove_select",
         )
@@ -559,7 +515,7 @@ class AISettingsContainer(ui.Container):
 
 
 class ChatbotChannelsContainer(ui.Container):
-    """Subpage for toggling and managing multiple AI chatbot channels."""
+    """Subpage for toggling and managing multiple AI chatbot channels and threads."""
 
     def __init__(self, guild_settings: dict, guild: discord.Guild, bot, parent_view):
         super().__init__()
@@ -569,24 +525,12 @@ class ChatbotChannelsContainer(ui.Container):
         self.parent_view = parent_view
         self._make_container()
 
-    def _compute_initial_page(self, selected_id: Optional[int], excluded_ids: Set[int]) -> int:
-        if not selected_id:
-            return 0
-        text_channels = [
-            ch for ch in self.guild.channels
-            if isinstance(ch, discord.TextChannel) and (ch.id == selected_id or ch.id not in excluded_ids)
-        ]
-        for idx, ch in enumerate(text_channels):
-            if ch.id == selected_id:
-                return idx // CBCSelect.PAGE_SIZE
-        return 0
-
     def _make_container(self):
         # 1. Header with < Back button
         back_btn = ui.Button(label="< Back", style=discord.ButtonStyle.gray)
         back_btn.callback = self._on_back
         header_section = ui.Section(
-            ui.TextDisplay("## Chat Bot Channels\n-# Choose which channels the AI responds to mentions and replies in."),
+            ui.TextDisplay("## Chat Bot Channels\n-# Choose which channels or threads the AI responds to mentions and replies in."),
             accessory=back_btn
         )
         self.add_item(header_section)
@@ -615,7 +559,6 @@ class ChatbotChannelsContainer(ui.Container):
         self.add_item(ui.Separator())
 
         slots = list(self.parent_view.cbc_slots or [])
-        text_channels = [ch for ch in self.guild.channels if isinstance(ch, discord.TextChannel)]
 
         # 3. Channels count & plan status note
         status_lines = [f"**Channels ({len(saved_channels)}/{max_channels})**"]
@@ -624,7 +567,7 @@ class ChatbotChannelsContainer(ui.Container):
                 f"-# Plan limit exceeded — only the first {max_channels} channel(s) are active."
             )
         elif not slots:
-            status_lines.append("-# Click **Add Channel** to select your first chatbot channel.")
+            status_lines.append("-# Click **Add Channel** to select your first chatbot channel or thread.")
         elif len(slots) >= max_channels and max_channels < DefaultSettings.PREMIUM_MAX_CHATBOT_CHANNELS:
             status_lines.append(
                 f"-# Channel limit reached ({max_channels}/{max_channels}). "
@@ -632,19 +575,13 @@ class ChatbotChannelsContainer(ui.Container):
             )
         self.add_item(ui.TextDisplay("\n".join(status_lines)))
 
-        # 4. Select menu per channel slot (none shown when first enabled)
+        # 4. Native searchable channel/thread select menu per slot (none shown when first enabled)
         for idx, ch_id in enumerate(slots[:DefaultSettings.PREMIUM_MAX_CHATBOT_CHANNELS]):
-            other_selected = {cid for j, cid in enumerate(slots) if j != idx and cid is not None}
-            if idx not in self.parent_view.cbc_pages:
-                self.parent_view.cbc_pages[idx] = self._compute_initial_page(ch_id, other_selected)
-            page = self.parent_view.cbc_pages[idx]
             cbc_select = CBCSelect(
                 guild=self.guild,
                 bot=self.bot,
                 slot_index=idx,
                 selected_id=ch_id,
-                excluded_ids=other_selected,
-                page=page,
             )
             self.add_item(ui.ActionRow(cbc_select))
 
@@ -659,7 +596,8 @@ class ChatbotChannelsContainer(ui.Container):
             return
 
         controls_row = ui.ActionRow()
-        can_add = (len(slots) < max_channels) and (len(slots) < len(text_channels))
+        has_any_channel = any(isinstance(ch, discord.TextChannel) for ch in self.guild.channels) or bool(getattr(self.guild, "threads", []))
+        can_add = (len(slots) < max_channels) and has_any_channel
         add_btn = ui.Button(
             label="Add Channel",
             emoji="➕",
@@ -1283,7 +1221,6 @@ class SettingsView(ui.LayoutView):
         self.plan_portal_url = None
         self.plan_page_idx = 1
         self.cbc_slots: Optional[List[Optional[int]]] = None
-        self.cbc_pages: Dict[int, int] = {}
         self.cbc_removing: bool = False
         self.render_general()
 
@@ -1337,7 +1274,6 @@ class SettingsView(ui.LayoutView):
 
     def render_ai(self):
         self.cbc_slots = None
-        self.cbc_pages = {}
         self.cbc_removing = False
         self.clear_items()
         container = AISettingsContainer(self.guild_settings, self.guild, self.bot, self)
@@ -1346,7 +1282,6 @@ class SettingsView(ui.LayoutView):
     def render_cbc_settings(self, reset_slots: bool = False):
         if reset_slots or self.cbc_slots is None:
             self.cbc_slots = list(DefaultSettings.get_configured_chatbot_channels(self.guild_settings))
-            self.cbc_pages = {}
             self.cbc_removing = False
         self.clear_items()
         container = ChatbotChannelsContainer(self.guild_settings, self.guild, self.bot, self)
@@ -1381,8 +1316,8 @@ class SettingsView(ui.LayoutView):
         if self.cbc_slots is None:
             self.cbc_slots = list(DefaultSettings.get_configured_chatbot_channels(self.guild_settings))
         max_channels = DefaultSettings.get_max_chatbot_channels(self.guild_settings)
-        text_channels = [ch for ch in self.guild.channels if isinstance(ch, discord.TextChannel)]
-        if len(self.cbc_slots) >= max_channels or len(self.cbc_slots) >= len(text_channels):
+        has_any_channel = any(isinstance(ch, discord.TextChannel) for ch in self.guild.channels) or bool(getattr(self.guild, "threads", []))
+        if len(self.cbc_slots) >= max_channels or not has_any_channel:
             await interaction.response.defer()
             return
         self.cbc_removing = False
@@ -1390,16 +1325,25 @@ class SettingsView(ui.LayoutView):
         self.render_cbc_settings()
         await interaction.response.edit_message(view=self)
 
-    async def update_cbc_slot(self, interaction: discord.Interaction, slot_index: int, channel_id: int, page: int = 0):
+    async def update_cbc_slot(self, interaction: discord.Interaction, slot_index: int, channel_id: int):
         if self.cbc_slots is None:
             self.cbc_slots = list(DefaultSettings.get_configured_chatbot_channels(self.guild_settings))
         if slot_index < 0 or slot_index >= len(self.cbc_slots):
             await interaction.response.defer()
             return
 
+        # Native ChannelSelect cannot hide channels selected in other slots; reject duplicates cleanly
+        if any(j != slot_index and cid == channel_id for j, cid in enumerate(self.cbc_slots)):
+            self.render_cbc_settings()
+            await interaction.response.edit_message(view=self)
+            await interaction.followup.send(
+                "That channel or thread is already selected in another slot.",
+                ephemeral=True,
+            )
+            return
+
         old_channels = DefaultSettings.get_configured_chatbot_channels(self.guild_settings)
         self.cbc_slots[slot_index] = channel_id
-        self.cbc_pages[slot_index] = page
         self.cbc_removing = False
 
         persisted_input = [cid for cid in self.cbc_slots if cid is not None]
@@ -1414,7 +1358,6 @@ class SettingsView(ui.LayoutView):
         enabled_int = 1 if DefaultSettings.is_chatbot_enabled(self.guild_settings) else 0
         self._sync_cbc_cache(enabled_int, saved_channels)
 
-        # Keep any trailing unselected slots intact while deduplicating saved channels
         trailing_blanks = [None for cid in self.cbc_slots if cid is None]
         self.cbc_slots = list(saved_channels) + trailing_blanks
         self.render_cbc_settings()
@@ -1448,15 +1391,6 @@ class SettingsView(ui.LayoutView):
 
         removed_val = self.cbc_slots.pop(slot_index)
         self.cbc_removing = False
-
-        # Re-index pagination state after slot removal
-        new_pages: Dict[int, int] = {}
-        for idx, p in self.cbc_pages.items():
-            if idx < slot_index:
-                new_pages[idx] = p
-            elif idx > slot_index:
-                new_pages[idx - 1] = p
-        self.cbc_pages = new_pages
 
         if removed_val is not None:
             old_channels = DefaultSettings.get_configured_chatbot_channels(self.guild_settings)

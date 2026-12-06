@@ -235,9 +235,10 @@ async def handle_get_guild_settings(request: web.Request) -> web.Response:
         "is_premium": bool(settings.get("is_premium", 0)),
     }
 
-    # Also include available text channels and bot permissions if bot is in guild
+    # Also include available text channels, active threads, and bot permissions if bot is in guild
     guild = bot.get_guild(guild_id)
     channels = []
+    threads = []
     bot_in_guild = guild is not None
     bot_has_permissions = False
     missing_permissions = []
@@ -250,7 +251,18 @@ async def handle_get_guild_settings(request: web.Request) -> web.Response:
     }
 
     if guild:
-        channels = [{"id": str(c.id), "name": c.name} for c in guild.text_channels]
+        channels = [{"id": str(c.id), "name": c.name, "type": "text"} for c in guild.text_channels]
+        threads = [
+            {
+                "id": str(t.id),
+                "name": t.name,
+                "type": "thread",
+                "parent_id": str(t.parent_id) if getattr(t, "parent_id", None) else "",
+                "parent_name": t.parent.name if getattr(t, "parent", None) else "",
+            }
+            for t in getattr(guild, "threads", [])
+            if not getattr(t, "archived", False)
+        ]
         me = guild.me
         if me:
             perms = me.guild_permissions
@@ -270,6 +282,7 @@ async def handle_get_guild_settings(request: web.Request) -> web.Response:
         "success": True,
         "settings": data,
         "channels": channels,
+        "threads": threads,
         "bot_in_guild": bot_in_guild,
         "bot_has_permissions": bot_has_permissions,
         "missing_permissions": missing_permissions
@@ -370,7 +383,9 @@ async def handle_save_guild_settings(request: web.Request) -> web.Response:
         if f in body:
             db_updates[f] = 1 if body[f] else 0
 
-    # BYOK keys
+    # BYOK keys & toggle
+    if "byok_enabled" in body:
+        db_updates["byok_enabled"] = 1 if body["byok_enabled"] else 0
     for k in ["byok_gemini_key", "byok_xai_key", "byok_openai_key", "byok_anthropic_key", "byok_deepseek_key"]:
         if k in body:
             db_updates[k] = str(body[k]).strip() if body[k] else None
