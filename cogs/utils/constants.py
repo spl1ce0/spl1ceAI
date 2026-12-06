@@ -168,6 +168,7 @@ class WelcomeMessages:
 class DefaultSettings:
     PREFIX = "!"
     CBC = None
+    CBC_ENABLED = 0
     LOG_CHANNEL = None
     LLM_PRIMARY = "gemini-3.8-flash"
     LLM_BACKUP1 = "gemini-3.7-flash"
@@ -194,11 +195,23 @@ class DefaultSettings:
     PREMIUM_WEEKLY_TOKEN_LIMIT = 1_000_000
     FREE_IMAGE_GEN_LIMIT_BIWEEKLY = 1
     PREMIUM_IMAGE_GEN_LIMIT_WEEKLY = 7
+    FREE_MAX_CHATBOT_CHANNELS = 2
+    PREMIUM_MAX_CHATBOT_CHANNELS = 10
+    BYOK_MAX_CHATBOT_CHANNELS = 10
     DEFAULT_MAX_OUTPUT_TOKENS = 2048
     PREMIUM_PRICE_EUR = "2.99€"
     POLAR_ORGANIZATION_SLUG = "spl1ceai"
     WEBHOOK_PORT = 8080
     STRIPE_WEBHOOK_PORT = 8080  # Backward-compatible alias
+
+    BYOK_KEY_COLUMNS = (
+        "byok_gemini_key",
+        "byok_xai_key",
+        "byok_openai_key",
+        "byok_anthropic_key",
+        "byok_deepseek_key",
+        "byok_glm_key",
+    )
 
     @classmethod
     def get_defaults_dict(cls) -> dict:
@@ -206,6 +219,8 @@ class DefaultSettings:
         return {
             "prefix": cls.PREFIX,
             "cbc": cls.CBC,
+            "cbc_enabled": cls.CBC_ENABLED,
+            "cbc_channels": [],
             "log_channel": cls.LOG_CHANNEL,
             "llm_primary": cls.LLM_PRIMARY,
             "llm_backup1": cls.LLM_BACKUP1,
@@ -229,4 +244,67 @@ class DefaultSettings:
             "footer_show_tokens": cls.FOOTER_SHOW_TOKENS,
             "footer_show_latency": cls.FOOTER_SHOW_LATENCY,
         }
+
+    @classmethod
+    def has_byok_keys(cls, guild_settings: dict) -> bool:
+        """Returns True if the guild has at least one BYOK provider API key stored."""
+        if not guild_settings:
+            return False
+        return any(guild_settings.get(k) for k in cls.BYOK_KEY_COLUMNS)
+
+    @classmethod
+    def get_max_chatbot_channels(cls, guild_settings: dict) -> int:
+        """Returns the maximum allowed chatbot channels for the guild's plan."""
+        if not guild_settings:
+            return cls.FREE_MAX_CHATBOT_CHANNELS
+        if guild_settings.get("is_premium"):
+            return cls.PREMIUM_MAX_CHATBOT_CHANNELS
+        if cls.has_byok_keys(guild_settings):
+            return cls.BYOK_MAX_CHATBOT_CHANNELS
+        return cls.FREE_MAX_CHATBOT_CHANNELS
+
+    @classmethod
+    def get_configured_chatbot_channels(cls, guild_settings: dict) -> list[int]:
+        """Returns the deduplicated ordered list of configured chatbot channel IDs."""
+        if not guild_settings:
+            return []
+        raw_channels = guild_settings.get("cbc_channels")
+        if raw_channels is not None:
+            result: list[int] = []
+            seen: set[int] = set()
+            for cid in raw_channels:
+                if cid is None:
+                    continue
+                try:
+                    int_id = int(cid)
+                except (TypeError, ValueError):
+                    continue
+                if int_id not in seen:
+                    seen.add(int_id)
+                    result.append(int_id)
+            return result
+        legacy_cbc = guild_settings.get("cbc")
+        if legacy_cbc is not None:
+            try:
+                return [int(legacy_cbc)]
+            except (TypeError, ValueError):
+                return []
+        return []
+
+    @classmethod
+    def is_chatbot_enabled(cls, guild_settings: dict) -> bool:
+        """Returns True if the chatbot channels feature is enabled for the guild."""
+        if not guild_settings:
+            return False
+        if "cbc_enabled" in guild_settings and guild_settings["cbc_enabled"] is not None:
+            return bool(guild_settings["cbc_enabled"])
+        return guild_settings.get("cbc") is not None
+
+    @classmethod
+    def get_active_chatbot_channels(cls, guild_settings: dict) -> list[int]:
+        """Returns the currently active chatbot channel IDs, respecting the toggle and plan limit."""
+        if not cls.is_chatbot_enabled(guild_settings):
+            return []
+        configured = cls.get_configured_chatbot_channels(guild_settings)
+        return configured[:cls.get_max_chatbot_channels(guild_settings)]
 

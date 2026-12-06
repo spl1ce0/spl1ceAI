@@ -3,7 +3,7 @@ from cogs.utils.constants import Emojis, DefaultSettings
 from discord import ui
 from discord.ext import commands
 import logging
-from typing import Optional
+from typing import Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 
@@ -172,25 +172,45 @@ class BYOKModal(ui.Modal, title="Link Custom API Keys"):
 class CBCSelect(ui.Select):
     PAGE_SIZE = 21
 
-    def __init__(self, guild: discord.Guild, bot, selected_id=None, page: int = 0):
+    def __init__(
+        self,
+        guild: discord.Guild,
+        bot,
+        slot_index: int = 0,
+        selected_id: Optional[int] = None,
+        excluded_ids: Optional[Set[int]] = None,
+        page: int = 0,
+    ):
         self.guild = guild
         self.bot = bot
+        self.slot_index = slot_index
         self.selected_id = selected_id
-        self.page = page
+        excluded = set(excluded_ids or ())
 
-        text_channels = [ch for ch in guild.channels if isinstance(ch, discord.TextChannel)]
+        text_channels = [
+            ch for ch in guild.channels
+            if isinstance(ch, discord.TextChannel) and (ch.id == selected_id or ch.id not in excluded)
+        ]
         total_channels = len(text_channels)
-        start_idx = page * self.PAGE_SIZE
+        max_page = max(0, (total_channels - 1) // self.PAGE_SIZE) if total_channels else 0
+        self.page = max(0, min(page, max_page))
+        start_idx = self.page * self.PAGE_SIZE
         end_idx = start_idx + self.PAGE_SIZE
         page_channels = text_channels[start_idx:end_idx]
 
         selected_ch = guild.get_channel(selected_id) if selected_id else None
-        placeholder = f"#{selected_ch.name}"[:100] if selected_ch else "Select ChatBot channel..."
+        if selected_ch:
+            placeholder = f"#{selected_ch.name}"[:100]
+        elif selected_id:
+            placeholder = f"#deleted-channel ({selected_id})"[:100]
+        else:
+            placeholder = "Select ChatBot channel..."
 
+        total_pages = ((total_channels - 1) // self.PAGE_SIZE) + 1 if total_channels else 1
         options = []
-        if page > 0:
+        if self.page > 0:
             options.append(discord.SelectOption(
-                label=f"< Previous ({page}/{((total_channels-1)//self.PAGE_SIZE)+1})",
+                label=f"< Previous ({self.page}/{total_pages})",
                 value="action_prev_page",
                 description="View previous page"
             ))
@@ -217,7 +237,7 @@ class CBCSelect(ui.Select):
 
         if end_idx < total_channels:
             options.append(discord.SelectOption(
-                label=f"Next > ({page+2}/{((total_channels-1)//self.PAGE_SIZE)+1})",
+                label=f"Next > ({self.page + 2}/{total_pages})",
                 value="action_next_page",
                 description="View next page"
             ))
@@ -225,17 +245,23 @@ class CBCSelect(ui.Select):
         if not options:
             options.append(discord.SelectOption(label="No text channels available", value="none"))
 
-        super().__init__(placeholder=placeholder, options=options, row=0)
+        super().__init__(
+            placeholder=placeholder,
+            options=options,
+            custom_id=f"cbc_select_{slot_index}",
+        )
 
     async def callback(self, interaction: discord.Interaction):
         selected_val = self.values[0]
 
         if selected_val == "action_prev_page":
-            self.view.render_ai(cbc_page=self.page - 1)
+            self.view.cbc_pages[self.slot_index] = max(0, self.page - 1)
+            self.view.render_cbc_settings()
             await interaction.response.edit_message(view=self.view)
             return
         elif selected_val == "action_next_page":
-            self.view.render_ai(cbc_page=self.page + 1)
+            self.view.cbc_pages[self.slot_index] = self.page + 1
+            self.view.render_cbc_settings()
             await interaction.response.edit_message(view=self.view)
             return
 
@@ -243,17 +269,45 @@ class CBCSelect(ui.Select):
             await interaction.response.defer()
             return
 
-        new_cbc = int(selected_val)
-        old_cbc = self.view.guild_settings.get("cbc")
+        await self.view.update_cbc_slot(interaction, self.slot_index, int(selected_val), page=self.page)
 
-        await self.bot.db_manager.update_guild_setting(self.guild.id, "cbc", new_cbc)
-        await self.bot.db_manager.log_settings_change(self.guild.id, interaction.user.id, "cbc", str(old_cbc), str(new_cbc))
 
-        self.bot.settings_cache.setdefault(self.guild.id, {})["cbc"] = new_cbc
-        self.view.guild_settings["cbc"] = new_cbc
+class CBCRemoveSelect(ui.Select):
+    """Select menu shown when removing one of multiple configured chatbot channels."""
 
-        self.view.render_ai(cbc_page=self.page)
-        await interaction.response.edit_message(view=self.view)
+    def __init__(self, guild: discord.Guild, slots: List[Optional[int]]):
+        self.guild = guild
+        options = []
+        for idx, ch_id in enumerate(slots[:25]):
+            if ch_id is None:
+                label = f"Slot #{idx + 1} (Unselected)"
+                desc = "Remove this empty channel slot"
+            else:
+                ch = guild.get_channel(ch_id)
+                if ch:
+                    label = f"#{ch.name}"[:100]
+                    cat = ch.category.name[:90] if getattr(ch, "category", None) else "No Category"
+                    desc = f"Slot #{idx + 1} • {cat}"[:100]
+                else:
+                    label = f"Deleted Channel ({ch_id})"[:100]
+                    desc = f"Slot #{idx + 1} • Channel no longer exists"
+            options.append(discord.SelectOption(label=label, value=str(idx), description=desc))
+
+        if not options:
+            options.append(discord.SelectOption(label="No channels to remove", value="none"))
+
+        super().__init__(
+            placeholder="Select a channel to remove...",
+            options=options,
+            custom_id="cbc_remove_select",
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        selected_val = self.values[0]
+        if selected_val == "none":
+            await interaction.response.defer()
+            return
+        await self.view.remove_cbc_slot(interaction, int(selected_val))
 
 
 class LogChannelSelect(ui.Select):
@@ -395,26 +449,12 @@ def get_model_emoji(model_id: str) -> str:
 
 
 class AISettingsContainer(ui.Container):
-    def __init__(self, guild_settings: dict, guild: discord.Guild, bot, parent_view, cbc_page: Optional[int] = None):
+    def __init__(self, guild_settings: dict, guild: discord.Guild, bot, parent_view):
         super().__init__()
         self.guild_settings = guild_settings
         self.guild = guild
         self.bot = bot
         self.parent_view = parent_view
-
-        cbc = self.guild_settings.get("cbc")
-        if cbc_page is None:
-            if cbc:
-                text_channels = [ch for ch in guild.channels if isinstance(ch, discord.TextChannel)]
-                try:
-                    idx = next(i for i, ch in enumerate(text_channels) if ch.id == cbc)
-                    cbc_page = idx // CBCSelect.PAGE_SIZE
-                except StopIteration:
-                    cbc_page = 0
-            else:
-                cbc_page = 0
-
-        self.cbc_page = cbc_page
         self._make_container()
 
     def _make_container(self):
@@ -423,36 +463,27 @@ class AISettingsContainer(ui.Container):
         self.add_item(self.parent_view.create_nav_row("ai"))
         self.add_item(ui.Separator())
 
-        # 1. ChatBot Channel
-        cbc = self.guild_settings.get("cbc")
-        cbc_state = "off" if cbc is None else "on"
+        # 1. ChatBot Channels (Submenu)
+        cbc_enabled = DefaultSettings.is_chatbot_enabled(self.guild_settings)
+        saved_channels = DefaultSettings.get_configured_chatbot_channels(self.guild_settings)
+        max_channels = DefaultSettings.get_max_chatbot_channels(self.guild_settings)
+        if not cbc_enabled:
+            cbc_summary = "Disabled • Configure channels where the AI responds to mentions & replies."
+        elif not saved_channels:
+            cbc_summary = f"Enabled • No channels added yet (0/{max_channels})."
+        else:
+            cbc_summary = f"Enabled • {len(saved_channels)}/{max_channels} channel(s) configured."
 
         cbc_display = ui.TextDisplay(
-            f"**Chat Bot Channel**\n"
-            f"-# Responds automatically to messages in this channel."
+            f"**Chat Bot Channels**\n"
+            f"-# {cbc_summary}"
         )
-        cbc_button = ui.Button(emoji=Emojis.ON if cbc_state == "on" else Emojis.OFF, style=discord.ButtonStyle.gray)
-        cbc_button.callback = self.cbc_toggle
+        cbc_button = ui.Button(emoji=Emojis.ARROW, style=discord.ButtonStyle.gray)
+        cbc_button.callback = self.cbc_submenu_open
         self.add_item(ui.Section(cbc_display, accessory=cbc_button))
-
-        if cbc is not None:
-            cbc_select = CBCSelect(guild=self.guild, bot=self.bot, selected_id=cbc, page=self.cbc_page)
-            select_row = ui.ActionRow()
-            select_row.add_item(cbc_select)
-            self.add_item(select_row)
-
         self.add_item(ui.Separator())
 
         # 2. System instructions
-        has_byok = bool(
-            self.guild_settings.get("byok_gemini_key") or 
-            self.guild_settings.get("byok_xai_key") or 
-            self.guild_settings.get("byok_openai_key") or 
-            self.guild_settings.get("byok_anthropic_key") or
-            self.guild_settings.get("byok_deepseek_key") or
-            self.guild_settings.get("byok_glm_key")
-        )
-
         prompt_display = ui.TextDisplay(
             f"**System instructions**\n"
             f"-# Set custom system instructions or guidelines for the AI."
@@ -493,21 +524,8 @@ class AISettingsContainer(ui.Container):
         ping_button.callback = self.reply_ping_toggle
         self.add_item(ui.Section(ping_display, accessory=ping_button))
 
-    async def cbc_toggle(self, interaction: discord.Interaction):
-        current_cbc = self.guild_settings.get("cbc")
-        if current_cbc is None:
-            default = next((ch.id for ch in self.guild.channels if isinstance(ch, discord.TextChannel)), None)
-            new_cbc = default
-        else:
-            new_cbc = None
-
-        await self.bot.db_manager.update_guild_setting(self.guild.id, "cbc", new_cbc)
-        await self.bot.db_manager.log_settings_change(self.guild.id, interaction.user.id, "cbc", str(current_cbc), str(new_cbc))
-
-        self.bot.settings_cache.setdefault(self.guild.id, {})["cbc"] = new_cbc
-        self.guild_settings["cbc"] = new_cbc
-
-        self.parent_view.render_ai(cbc_page=None)
+    async def cbc_submenu_open(self, interaction: discord.Interaction):
+        self.parent_view.render_cbc_settings(reset_slots=True)
         await interaction.response.edit_message(view=self.parent_view)
 
     async def prompt_submenu_open(self, interaction: discord.Interaction):
@@ -536,7 +554,148 @@ class AISettingsContainer(ui.Container):
         self.bot.settings_cache.setdefault(self.guild.id, {})["reply_ping"] = new_ping
         self.guild_settings["reply_ping"] = new_ping
 
-        self.parent_view.render_ai(cbc_page=self.cbc_page)
+        self.parent_view.render_ai()
+        await interaction.response.edit_message(view=self.parent_view)
+
+
+class ChatbotChannelsContainer(ui.Container):
+    """Subpage for toggling and managing multiple AI chatbot channels."""
+
+    def __init__(self, guild_settings: dict, guild: discord.Guild, bot, parent_view):
+        super().__init__()
+        self.guild_settings = guild_settings
+        self.guild = guild
+        self.bot = bot
+        self.parent_view = parent_view
+        self._make_container()
+
+    def _compute_initial_page(self, selected_id: Optional[int], excluded_ids: Set[int]) -> int:
+        if not selected_id:
+            return 0
+        text_channels = [
+            ch for ch in self.guild.channels
+            if isinstance(ch, discord.TextChannel) and (ch.id == selected_id or ch.id not in excluded_ids)
+        ]
+        for idx, ch in enumerate(text_channels):
+            if ch.id == selected_id:
+                return idx // CBCSelect.PAGE_SIZE
+        return 0
+
+    def _make_container(self):
+        # 1. Header with < Back button
+        back_btn = ui.Button(label="< Back", style=discord.ButtonStyle.gray)
+        back_btn.callback = self._on_back
+        header_section = ui.Section(
+            ui.TextDisplay("## Chat Bot Channels\n-# Choose which channels the AI responds to mentions and replies in."),
+            accessory=back_btn
+        )
+        self.add_item(header_section)
+        self.add_item(ui.Separator())
+
+        # 2. Master Enable/Disable Toggle
+        cbc_enabled = DefaultSettings.is_chatbot_enabled(self.guild_settings)
+        saved_channels = DefaultSettings.get_configured_chatbot_channels(self.guild_settings)
+        max_channels = DefaultSettings.get_max_chatbot_channels(self.guild_settings)
+
+        toggle_desc = "Enable or disable the AI chatbot across all configured channels."
+        if not cbc_enabled and saved_channels:
+            toggle_desc += f" ({len(saved_channels)} saved channel(s) paused.)"
+
+        toggle_display = ui.TextDisplay(
+            f"**Chat Bot Channels**\n"
+            f"-# {toggle_desc}"
+        )
+        toggle_btn = ui.Button(emoji=Emojis.ON if cbc_enabled else Emojis.OFF, style=discord.ButtonStyle.gray)
+        toggle_btn.callback = self._on_toggle
+        self.add_item(ui.Section(toggle_display, accessory=toggle_btn))
+
+        if not cbc_enabled:
+            return
+
+        self.add_item(ui.Separator())
+
+        slots = list(self.parent_view.cbc_slots or [])
+        text_channels = [ch for ch in self.guild.channels if isinstance(ch, discord.TextChannel)]
+
+        # 3. Channels count & plan status note
+        status_lines = [f"**Channels ({len(saved_channels)}/{max_channels})**"]
+        if len(saved_channels) > max_channels:
+            status_lines.append(
+                f"-# Plan limit exceeded — only the first {max_channels} channel(s) are active."
+            )
+        elif not slots:
+            status_lines.append("-# Click **Add Channel** to select your first chatbot channel.")
+        elif len(slots) >= max_channels and max_channels < DefaultSettings.PREMIUM_MAX_CHATBOT_CHANNELS:
+            status_lines.append(
+                f"-# Channel limit reached ({max_channels}/{max_channels}). "
+                f"Upgrade to Premium for up to {DefaultSettings.PREMIUM_MAX_CHATBOT_CHANNELS} channels."
+            )
+        self.add_item(ui.TextDisplay("\n".join(status_lines)))
+
+        # 4. Select menu per channel slot (none shown when first enabled)
+        for idx, ch_id in enumerate(slots[:DefaultSettings.PREMIUM_MAX_CHATBOT_CHANNELS]):
+            other_selected = {cid for j, cid in enumerate(slots) if j != idx and cid is not None}
+            if idx not in self.parent_view.cbc_pages:
+                self.parent_view.cbc_pages[idx] = self._compute_initial_page(ch_id, other_selected)
+            page = self.parent_view.cbc_pages[idx]
+            cbc_select = CBCSelect(
+                guild=self.guild,
+                bot=self.bot,
+                slot_index=idx,
+                selected_id=ch_id,
+                excluded_ids=other_selected,
+                page=page,
+            )
+            self.add_item(ui.ActionRow(cbc_select))
+
+        # 5. Remove picker or Add/Remove buttons
+        if self.parent_view.cbc_removing and slots:
+            remove_select = CBCRemoveSelect(guild=self.guild, slots=slots)
+            self.add_item(ui.ActionRow(remove_select))
+
+            cancel_btn = ui.Button(label="Cancel", style=discord.ButtonStyle.gray)
+            cancel_btn.callback = self._on_cancel_remove
+            self.add_item(ui.ActionRow(cancel_btn))
+            return
+
+        controls_row = ui.ActionRow()
+        can_add = (len(slots) < max_channels) and (len(slots) < len(text_channels))
+        add_btn = ui.Button(
+            label="Add Channel",
+            emoji="➕",
+            style=discord.ButtonStyle.green,
+            disabled=not can_add,
+        )
+        add_btn.callback = self._on_add_channel
+        controls_row.add_item(add_btn)
+
+        if slots:
+            remove_btn = ui.Button(
+                label="Remove Channel",
+                emoji="➖",
+                style=discord.ButtonStyle.red,
+            )
+            remove_btn.callback = self._on_remove_channel
+            controls_row.add_item(remove_btn)
+
+        self.add_item(controls_row)
+
+    async def _on_back(self, interaction: discord.Interaction):
+        self.parent_view.render_ai()
+        await interaction.response.edit_message(view=self.parent_view)
+
+    async def _on_toggle(self, interaction: discord.Interaction):
+        await self.parent_view.toggle_cbc(interaction)
+
+    async def _on_add_channel(self, interaction: discord.Interaction):
+        await self.parent_view.add_cbc_slot(interaction)
+
+    async def _on_remove_channel(self, interaction: discord.Interaction):
+        await self.parent_view.begin_or_execute_cbc_remove(interaction)
+
+    async def _on_cancel_remove(self, interaction: discord.Interaction):
+        self.parent_view.cbc_removing = False
+        self.parent_view.render_cbc_settings()
         await interaction.response.edit_message(view=self.parent_view)
 
 
@@ -1004,6 +1163,7 @@ class PlanSettingsContainer(ui.Container):
                 f"## Free Plan{curr_tag}\n"
                 f"**0.00€ / month**\n\n"
                 f"✅ 100k tokens/week\n"
+                f"✅ Up to {DefaultSettings.FREE_MAX_CHATBOT_CHANNELS} chatbot channels\n"
                 f"✅ 5–10 message context window\n"
                 f"✅ 2 image gens/month\n"
                 f"✅ Websearch\n"
@@ -1017,6 +1177,7 @@ class PlanSettingsContainer(ui.Container):
                 f"## Premium Plan{curr_tag}\n"
                 f"**2.99€ / month**\n\n"
                 f"✅ 1M tokens/week\n"
+                f"✅ Up to {DefaultSettings.PREMIUM_MAX_CHATBOT_CHANNELS} chatbot channels\n"
                 f"✅ 30 message context window\n"
                 f"✅ 20 image gens/month\n"
                 f"✅ Websearch\n"
@@ -1030,6 +1191,7 @@ class PlanSettingsContainer(ui.Container):
                 f"## Bring Your Own Key{curr_tag}\n"
                 f"**0.00€ / month**\n\n"
                 f"✅ ∞ tokens/week\n"
+                f"✅ Up to {DefaultSettings.BYOK_MAX_CHATBOT_CHANNELS} chatbot channels\n"
                 f"✅ 30 message context window\n"
                 f"✅ ∞ image gens/week\n"
                 f"✅ Websearch\n"
@@ -1120,6 +1282,9 @@ class SettingsView(ui.LayoutView):
         self.plan_checkout_url = None
         self.plan_portal_url = None
         self.plan_page_idx = 1
+        self.cbc_slots: Optional[List[Optional[int]]] = None
+        self.cbc_pages: Dict[int, int] = {}
+        self.cbc_removing: bool = False
         self.render_general()
 
     def create_nav_row(self, active_cat: str) -> ui.ActionRow:
@@ -1170,10 +1335,145 @@ class SettingsView(ui.LayoutView):
         container = GeneralSettingsContainer(self.guild_settings, self.guild, self.bot, self)
         self.add_item(container)
 
-    def render_ai(self, cbc_page: Optional[int] = None):
+    def render_ai(self):
+        self.cbc_slots = None
+        self.cbc_pages = {}
+        self.cbc_removing = False
         self.clear_items()
-        container = AISettingsContainer(self.guild_settings, self.guild, self.bot, self, cbc_page=cbc_page)
+        container = AISettingsContainer(self.guild_settings, self.guild, self.bot, self)
         self.add_item(container)
+
+    def render_cbc_settings(self, reset_slots: bool = False):
+        if reset_slots or self.cbc_slots is None:
+            self.cbc_slots = list(DefaultSettings.get_configured_chatbot_channels(self.guild_settings))
+            self.cbc_pages = {}
+            self.cbc_removing = False
+        self.clear_items()
+        container = ChatbotChannelsContainer(self.guild_settings, self.guild, self.bot, self)
+        self.add_item(container)
+
+    def _sync_cbc_cache(self, enabled: int, channels: List[int]) -> None:
+        legacy_cbc = channels[0] if (enabled and channels) else None
+        cache_entry = self.bot.settings_cache.setdefault(self.guild.id, {})
+        cache_entry["cbc_enabled"] = enabled
+        cache_entry["cbc_channels"] = list(channels)
+        cache_entry["cbc"] = legacy_cbc
+        self.guild_settings["cbc_enabled"] = enabled
+        self.guild_settings["cbc_channels"] = list(channels)
+        self.guild_settings["cbc"] = legacy_cbc
+
+    async def toggle_cbc(self, interaction: discord.Interaction):
+        was_enabled = DefaultSettings.is_chatbot_enabled(self.guild_settings)
+        new_enabled = await self.bot.db_manager.set_chatbot_enabled(self.guild.id, not was_enabled)
+        saved_channels = DefaultSettings.get_configured_chatbot_channels(self.guild_settings)
+        await self.bot.db_manager.log_settings_change(
+            self.guild.id,
+            interaction.user.id,
+            "cbc_enabled",
+            str(int(was_enabled)),
+            str(new_enabled),
+        )
+        self._sync_cbc_cache(new_enabled, saved_channels)
+        self.render_cbc_settings(reset_slots=True)
+        await interaction.response.edit_message(view=self)
+
+    async def add_cbc_slot(self, interaction: discord.Interaction):
+        if self.cbc_slots is None:
+            self.cbc_slots = list(DefaultSettings.get_configured_chatbot_channels(self.guild_settings))
+        max_channels = DefaultSettings.get_max_chatbot_channels(self.guild_settings)
+        text_channels = [ch for ch in self.guild.channels if isinstance(ch, discord.TextChannel)]
+        if len(self.cbc_slots) >= max_channels or len(self.cbc_slots) >= len(text_channels):
+            await interaction.response.defer()
+            return
+        self.cbc_removing = False
+        self.cbc_slots.append(None)
+        self.render_cbc_settings()
+        await interaction.response.edit_message(view=self)
+
+    async def update_cbc_slot(self, interaction: discord.Interaction, slot_index: int, channel_id: int, page: int = 0):
+        if self.cbc_slots is None:
+            self.cbc_slots = list(DefaultSettings.get_configured_chatbot_channels(self.guild_settings))
+        if slot_index < 0 or slot_index >= len(self.cbc_slots):
+            await interaction.response.defer()
+            return
+
+        old_channels = DefaultSettings.get_configured_chatbot_channels(self.guild_settings)
+        self.cbc_slots[slot_index] = channel_id
+        self.cbc_pages[slot_index] = page
+        self.cbc_removing = False
+
+        persisted_input = [cid for cid in self.cbc_slots if cid is not None]
+        saved_channels = await self.bot.db_manager.set_chatbot_channels(self.guild.id, persisted_input)
+        await self.bot.db_manager.log_settings_change(
+            self.guild.id,
+            interaction.user.id,
+            "cbc_channels",
+            str(old_channels),
+            str(saved_channels),
+        )
+        enabled_int = 1 if DefaultSettings.is_chatbot_enabled(self.guild_settings) else 0
+        self._sync_cbc_cache(enabled_int, saved_channels)
+
+        # Keep any trailing unselected slots intact while deduplicating saved channels
+        trailing_blanks = [None for cid in self.cbc_slots if cid is None]
+        self.cbc_slots = list(saved_channels) + trailing_blanks
+        self.render_cbc_settings()
+        await interaction.response.edit_message(view=self)
+
+    async def begin_or_execute_cbc_remove(self, interaction: discord.Interaction):
+        if self.cbc_slots is None:
+            self.cbc_slots = list(DefaultSettings.get_configured_chatbot_channels(self.guild_settings))
+        if not self.cbc_slots:
+            await interaction.response.defer()
+            return
+
+        # Single slot or trailing unselected slot: remove directly in one click
+        if len(self.cbc_slots) == 1 or self.cbc_slots[-1] is None:
+            await self.remove_cbc_slot(interaction, len(self.cbc_slots) - 1)
+            return
+
+        # Multiple configured channels: show selector so any channel can be removed
+        self.cbc_removing = True
+        self.render_cbc_settings()
+        await interaction.response.edit_message(view=self)
+
+    async def remove_cbc_slot(self, interaction: discord.Interaction, slot_index: int):
+        if self.cbc_slots is None:
+            self.cbc_slots = list(DefaultSettings.get_configured_chatbot_channels(self.guild_settings))
+        if slot_index < 0 or slot_index >= len(self.cbc_slots):
+            self.cbc_removing = False
+            self.render_cbc_settings()
+            await interaction.response.edit_message(view=self)
+            return
+
+        removed_val = self.cbc_slots.pop(slot_index)
+        self.cbc_removing = False
+
+        # Re-index pagination state after slot removal
+        new_pages: Dict[int, int] = {}
+        for idx, p in self.cbc_pages.items():
+            if idx < slot_index:
+                new_pages[idx] = p
+            elif idx > slot_index:
+                new_pages[idx - 1] = p
+        self.cbc_pages = new_pages
+
+        if removed_val is not None:
+            old_channels = DefaultSettings.get_configured_chatbot_channels(self.guild_settings)
+            persisted_input = [cid for cid in self.cbc_slots if cid is not None]
+            saved_channels = await self.bot.db_manager.set_chatbot_channels(self.guild.id, persisted_input)
+            await self.bot.db_manager.log_settings_change(
+                self.guild.id,
+                interaction.user.id,
+                "cbc_channels",
+                str(old_channels),
+                str(saved_channels),
+            )
+            enabled_int = 1 if DefaultSettings.is_chatbot_enabled(self.guild_settings) else 0
+            self._sync_cbc_cache(enabled_int, saved_channels)
+
+        self.render_cbc_settings()
+        await interaction.response.edit_message(view=self)
 
     def render_prompt_settings(self):
         self.clear_items()

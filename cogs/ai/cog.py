@@ -547,9 +547,12 @@ class AI(commands.Cog):
         guild_id = message.guild.id if message.guild else None
         
         is_summoned = channel_id in self.active_summons
-        is_chatbot_channel = bool(guild_id and self.bot.settings_cache.get(guild_id, {}).get("cbc") == channel_id)
+        guild_settings = self.bot.settings_cache.get(guild_id, {}) if guild_id else {}
+        is_chatbot_channel = bool(
+            guild_id and channel_id in DefaultSettings.get_active_chatbot_channels(guild_settings)
+        )
 
-        # 1. Must be in either the designated chatbot channel (CBC) OR actively summoned
+        # 1. Must be in either a designated chatbot channel (CBC) OR actively summoned
         if not is_chatbot_channel and not is_summoned:
             return False, is_summoned, is_chatbot_channel
 

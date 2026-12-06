@@ -48,6 +48,7 @@ Limits below are the constants and branches in `DefaultSettings`, `check_ai_quot
 | **Vision** | Off | On | See the note under this table |
 | **Images** | 1 generation, then a 14-day wait from `last_image_ts` | 7 per week (`PREMIUM_IMAGE_GEN_LIMIT_WEEKLY`) | Not metered when the BYOK quota short-circuit applies |
 | **Custom instructions** | Ignored | `custom_prompt` is appended | Appended when the same BYOK short-circuit is true |
+| **Chatbot channels** | Up to 2 (`FREE_MAX_CHATBOT_CHANNELS`) | Up to 10 (`PREMIUM_MAX_CHATBOT_CHANNELS`) | Up to 10 (`BYOK_MAX_CHATBOT_CHANNELS`, when any BYOK key is stored) |
 
 History depth and `enable_vision` use a different check than the quota short-circuit. In `/ask` and `on_message` they turn on when `is_premium` is set **or** `byok_gemini_key`, `byok_xai_key`, `byok_openai_key`, or `byok_anthropic_key` is non-empty. That check does not read `byok_enabled`, `byok_deepseek_key`, or `byok_glm_key`. A DeepSeek-only or GLM-only guild can be unmetered and still stay on the free history/vision limits.
 
@@ -63,7 +64,7 @@ Free history is 5 messages on `/ask` and 15 on chatbot mentions, not a 5–10 wi
 
 ## 🎯 Message Trigger Mechanics
 
-1. **Chatbot channel (`guild_settings.cbc`)**: replies only to @mentions of the bot and to replies to the bot. Other chatter is ignored. System messages and messages with neither text nor attachments are ignored before that check.
+1. **Chatbot channels (`guild_settings.cbc_enabled` + `guild_chatbot_channels`)**: when enabled, replies only to @mentions of the bot and to replies to the bot in active configured channels (capped at the guild's plan limit via `DefaultSettings.get_active_chatbot_channels`). Other chatter is ignored. System messages and messages with neither text nor attachments are ignored before that check.
 2. **`/summon`**: default duration `10m`. `parse_time` accepts `<number><s|m|h>`. The row is stored in `ai_summon` and in memory. The same mention/reply rule applies until expiry, then the bot posts the session token total from `InfoMessages.summon_ended`.
 3. **Everywhere else**: no `on_message` reply. `/ask` and `/summarize` still run. `/ask` is guild-only and takes a question plus an optional image attachment (the attachment is only sent to the model when vision is enabled).
 
