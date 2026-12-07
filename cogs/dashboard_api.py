@@ -121,10 +121,17 @@ async def handle_settings_schema(request: web.Request) -> web.Response:
             {
                 "id": "cbc_enabled",
                 "channelKey": "cbc_channel",
+                "channelsKey": "cbc_channels",
                 "category": "ai",
-                "name": "Chat Bot Channel",
-                "description": "Responds automatically to messages in this channel without needing mentions.",
+                "name": "Chat Bot Channels",
+                "description": "Responds to mentions and replies in configured channels.",
                 "type": "channel_toggle",
+                "multiSelect": True,
+                "limits": {
+                    "free": DefaultSettings.FREE_MAX_CHATBOT_CHANNELS,
+                    "premium": DefaultSettings.PREMIUM_MAX_CHATBOT_CHANNELS,
+                    "byok": DefaultSettings.BYOK_MAX_CHATBOT_CHANNELS,
+                },
                 "default": False,
                 "defaultChannel": "general",
             },
@@ -199,11 +206,17 @@ async def handle_get_guild_settings(request: web.Request) -> web.Response:
 
     settings = await get_guild_settings_dict(bot, guild_id)
 
+    cbc_enabled = DefaultSettings.is_chatbot_enabled(settings)
+    cbc_channels = DefaultSettings.get_configured_chatbot_channels(settings)
+    max_chatbot_channels = DefaultSettings.get_max_chatbot_channels(settings)
+
     # Formatted response for frontend consumption
     data = {
         "prefix": settings.get("prefix", DefaultSettings.PREFIX),
-        "cbc_enabled": settings.get("cbc") is not None,
-        "cbc_channel": str(settings.get("cbc")) if settings.get("cbc") else "",
+        "cbc_enabled": cbc_enabled,
+        "cbc_channel": str(cbc_channels[0]) if cbc_channels else "",
+        "cbc_channels": [str(cid) for cid in cbc_channels],
+        "max_chatbot_channels": max_chatbot_channels,
         "reply_ping": bool(settings.get("reply_ping", 1)),
         "custom_prompt": settings.get("custom_prompt", "") or "",
         "log_enabled": settings.get("log_channel") is not None,
@@ -222,9 +235,10 @@ async def handle_get_guild_settings(request: web.Request) -> web.Response:
         "is_premium": bool(settings.get("is_premium", 0)),
     }
 
-    # Also include available text channels and bot permissions if bot is in guild
+    # Also include available text channels, active threads, and bot permissions if bot is in guild
     guild = bot.get_guild(guild_id)
     channels = []
+    threads = []
     bot_in_guild = guild is not None
     bot_has_permissions = False
     missing_permissions = []
@@ -237,7 +251,18 @@ async def handle_get_guild_settings(request: web.Request) -> web.Response:
     }
 
     if guild:
-        channels = [{"id": str(c.id), "name": c.name} for c in guild.text_channels]
+        channels = [{"id": str(c.id), "name": c.name, "type": "text"} for c in guild.text_channels]
+        threads = [
+            {
+                "id": str(t.id),
+                "name": t.name,
+                "type": "thread",
+                "parent_id": str(t.parent_id) if getattr(t, "parent_id", None) else "",
+                "parent_name": t.parent.name if getattr(t, "parent", None) else "",
+            }
+            for t in getattr(guild, "threads", [])
+            if not getattr(t, "archived", False)
+        ]
         me = guild.me
         if me:
             perms = me.guild_permissions
@@ -257,6 +282,7 @@ async def handle_get_guild_settings(request: web.Request) -> web.Response:
         "success": True,
         "settings": data,
         "channels": channels,
+        "threads": threads,
         "bot_in_guild": bot_in_guild,
         "bot_has_permissions": bot_has_permissions,
         "missing_permissions": missing_permissions
@@ -333,6 +359,7 @@ async def handle_save_guild_settings(request: web.Request) -> web.Response:
 
     # Translate frontend schema keys to DB column names
     db_updates = {}
+    current_settings = await get_guild_settings_dict(bot, guild_id)
 
     if "prefix" in body:
         db_updates["prefix"] = str(body["prefix"])[:10]
@@ -340,17 +367,6 @@ async def handle_save_guild_settings(request: web.Request) -> web.Response:
         db_updates["reply_ping"] = 1 if body["reply_ping"] else 0
     if "custom_prompt" in body:
         db_updates["custom_prompt"] = str(body["custom_prompt"])[:2000] if body["custom_prompt"] else None
-    
-    # CBC channel logic
-    if "cbc_enabled" in body:
-        if not body["cbc_enabled"]:
-            db_updates["cbc"] = None
-        elif "cbc_channel" in body:
-            try:
-                db_updates["cbc"] = int(body["cbc_channel"])
-            except ValueError:
-                # If channel name string passed, resolve or keep
-                pass
 
     # Log channel logic
     if "log_enabled" in body:
@@ -359,7 +375,7 @@ async def handle_save_guild_settings(request: web.Request) -> web.Response:
         elif "log_channel" in body:
             try:
                 db_updates["log_channel"] = int(body["log_channel"])
-            except ValueError:
+            except (TypeError, ValueError):
                 pass
 
     # Footer toggles
@@ -367,7 +383,9 @@ async def handle_save_guild_settings(request: web.Request) -> web.Response:
         if f in body:
             db_updates[f] = 1 if body[f] else 0
 
-    # BYOK keys
+    # BYOK keys & toggle
+    if "byok_enabled" in body:
+        db_updates["byok_enabled"] = 1 if body["byok_enabled"] else 0
     for k in ["byok_gemini_key", "byok_xai_key", "byok_openai_key", "byok_anthropic_key", "byok_deepseek_key"]:
         if k in body:
             db_updates[k] = str(body[k]).strip() if body[k] else None
@@ -375,7 +393,50 @@ async def handle_save_guild_settings(request: web.Request) -> web.Response:
     if "byok_primary_model" in body:
         db_updates["byok_primary_model"] = str(body["byok_primary_model"])
 
-    # Persist all updates to DatabaseManager
+    # CBC channel logic (supports multi-channel `cbc_channels` and legacy single `cbc_channel`)
+    effective_settings = {**current_settings, **db_updates}
+    max_chatbot_channels = DefaultSettings.get_max_chatbot_channels(effective_settings)
+    cbc_enabled_update: Optional[bool] = None
+    cbc_channels_update: Optional[list[int]] = None
+
+    if "cbc_enabled" in body:
+        cbc_enabled_update = bool(body["cbc_enabled"])
+
+    if "cbc_channels" in body:
+        raw_channels = body["cbc_channels"]
+        if not isinstance(raw_channels, list):
+            return web.json_response({"error": "cbc_channels must be a list of channel IDs"}, status=400)
+        parsed_channels: list[int] = []
+        seen_ids: set[int] = set()
+        for item in raw_channels:
+            if item is None or str(item).strip() == "":
+                continue
+            try:
+                cid = int(item)
+            except (TypeError, ValueError):
+                return web.json_response({"error": f"Invalid channel ID in cbc_channels: {item!r}"}, status=400)
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                parsed_channels.append(cid)
+        if len(parsed_channels) > max_chatbot_channels:
+            return web.json_response(
+                {"error": f"Maximum of {max_chatbot_channels} chatbot channels allowed for this server plan."},
+                status=400,
+            )
+        cbc_channels_update = parsed_channels
+    elif "cbc_channel" in body and (cbc_enabled_update is not False):
+        raw_single = body["cbc_channel"]
+        if raw_single is None or str(raw_single).strip() == "":
+            cbc_channels_update = []
+        else:
+            try:
+                cbc_channels_update = [int(raw_single)]
+            except (TypeError, ValueError):
+                # If channel name string passed, ignore just like before
+                pass
+
+    # Persist all standard column updates to DatabaseManager
+    updated_keys = list(db_updates.keys())
     for key, val in db_updates.items():
         try:
             await bot.db_manager.update_guild_setting(guild_id, key, val)
@@ -383,10 +444,33 @@ async def handle_save_guild_settings(request: web.Request) -> web.Response:
         except Exception as e:
             logger.error(f"Failed to update setting {key} for guild {guild_id}: {e}")
 
+    # Persist chatbot toggle & channels (order ensures legacy `cbc` stays synced)
+    if cbc_enabled_update is not None:
+        try:
+            enabled_int = await bot.db_manager.set_chatbot_enabled(guild_id, cbc_enabled_update)
+            cache_entry = bot.settings_cache.setdefault(guild_id, {})
+            cache_entry["cbc_enabled"] = enabled_int
+            channels_now = DefaultSettings.get_configured_chatbot_channels(cache_entry)
+            cache_entry["cbc"] = channels_now[0] if (enabled_int and channels_now) else None
+            updated_keys.append("cbc_enabled")
+        except Exception as e:
+            logger.error(f"Failed to update cbc_enabled for guild {guild_id}: {e}")
+
+    if cbc_channels_update is not None:
+        try:
+            saved_channels = await bot.db_manager.set_chatbot_channels(guild_id, cbc_channels_update)
+            cache_entry = bot.settings_cache.setdefault(guild_id, {})
+            cache_entry["cbc_channels"] = saved_channels
+            is_enabled_now = DefaultSettings.is_chatbot_enabled(cache_entry)
+            cache_entry["cbc"] = saved_channels[0] if (is_enabled_now and saved_channels) else None
+            updated_keys.append("cbc_channels")
+        except Exception as e:
+            logger.error(f"Failed to update cbc_channels for guild {guild_id}: {e}")
+
     return web.json_response({
         "success": True,
         "message": "Settings updated successfully",
-        "updated": list(db_updates.keys())
+        "updated": updated_keys
     })
 
 

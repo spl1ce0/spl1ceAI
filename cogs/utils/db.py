@@ -1,7 +1,7 @@
 import logging
 import datetime
 import time
-from typing import Optional, List, Tuple
+from typing import Dict, List, Optional, Tuple
 from cogs.utils.constants import DefaultSettings
 
 logger = logging.getLogger(__name__)
@@ -58,7 +58,16 @@ class DatabaseManager:
                 "updated_at TEXT DEFAULT CURRENT_TIMESTAMP)"
             )
             await cursor.execute(
-                "CREATE TABLE IF NOT EXISTS guild_settings (guild_id INTEGER PRIMARY KEY, prefix TEXT NOT NULL DEFAULT '!', cbc INTEGER, log_channel INTEGER, llm_primary TEXT NOT NULL DEFAULT 'gemini-3.8-flash', llm_backup1 TEXT NOT NULL DEFAULT 'gemini-3.7-flash', llm_backup2 TEXT NOT NULL DEFAULT 'anthropic', llm_backup3 TEXT NOT NULL DEFAULT 'deepseek', llm_timeout INTEGER NOT NULL DEFAULT 15, reply_ping INTEGER NOT NULL DEFAULT 1)"
+                "CREATE TABLE IF NOT EXISTS guild_settings (guild_id INTEGER PRIMARY KEY, prefix TEXT NOT NULL DEFAULT '!', cbc INTEGER, cbc_enabled INTEGER NOT NULL DEFAULT 0, log_channel INTEGER, llm_primary TEXT NOT NULL DEFAULT 'gemini-3.8-flash', llm_backup1 TEXT NOT NULL DEFAULT 'gemini-3.7-flash', llm_backup2 TEXT NOT NULL DEFAULT 'anthropic', llm_backup3 TEXT NOT NULL DEFAULT 'deepseek', llm_timeout INTEGER NOT NULL DEFAULT 15, reply_ping INTEGER NOT NULL DEFAULT 1)"
+            )
+            await cursor.execute(
+                "CREATE TABLE IF NOT EXISTS guild_chatbot_channels ("
+                "guild_id INTEGER NOT NULL, "
+                "channel_id INTEGER NOT NULL, "
+                "position INTEGER NOT NULL DEFAULT 0, "
+                "mode TEXT NOT NULL DEFAULT 'mention', "
+                "created_at TEXT DEFAULT CURRENT_TIMESTAMP, "
+                "PRIMARY KEY (guild_id, channel_id))"
             )
 
             # --- Telemetry Tables ---
@@ -250,6 +259,7 @@ class DatabaseManager:
             await cursor.execute("CREATE INDEX IF NOT EXISTS idx_game_telemetry_ts ON game_telemetry (timestamp)")
             await cursor.execute("CREATE INDEX IF NOT EXISTS idx_command_telemetry_user ON command_telemetry (user_id)")
             await cursor.execute("CREATE INDEX IF NOT EXISTS idx_ai_telemetry_user ON ai_telemetry (user_id)")
+            await cursor.execute("CREATE INDEX IF NOT EXISTS idx_guild_chatbot_channels_guild ON guild_chatbot_channels (guild_id, position)")
 
             await self.db.commit()
 
@@ -346,6 +356,15 @@ class DatabaseManager:
                 logger.info("Migration: Adding footer_show_latency column to guild_settings")
                 await cursor.execute("ALTER TABLE guild_settings ADD COLUMN footer_show_latency INTEGER NOT NULL DEFAULT 0")
                 migrated = True
+            if "cbc_enabled" not in columns:
+                logger.info("Migration: Adding cbc_enabled column to guild_settings and migrating legacy cbc channels")
+                await cursor.execute("ALTER TABLE guild_settings ADD COLUMN cbc_enabled INTEGER NOT NULL DEFAULT 0")
+                await cursor.execute("UPDATE guild_settings SET cbc_enabled = 1 WHERE cbc IS NOT NULL")
+                await cursor.execute(
+                    "INSERT OR IGNORE INTO guild_chatbot_channels (guild_id, channel_id, position) "
+                    "SELECT guild_id, cbc, 0 FROM guild_settings WHERE cbc IS NOT NULL"
+                )
+                migrated = True
                 
             if migrated:
                 await self.db.commit()
@@ -416,26 +435,128 @@ class DatabaseManager:
 
     # --- Guild Settings Management ---
     
-    async def get_all_guild_settings(self) -> List[Any]:
+    async def get_all_chatbot_channels(self) -> Dict[int, List[int]]:
+        """Fetches all configured chatbot channel IDs grouped by guild_id in display order."""
+        channels_by_guild: Dict[int, List[int]] = {}
+        async with self.db.cursor() as cursor:
+            await cursor.execute(
+                "SELECT guild_id, channel_id FROM guild_chatbot_channels "
+                "ORDER BY guild_id ASC, position ASC, created_at ASC"
+            )
+            for row in await cursor.fetchall():
+                channels_by_guild.setdefault(int(row[0]), []).append(int(row[1]))
+        return channels_by_guild
+
+    async def get_chatbot_channels(self, guild_id: int) -> List[int]:
+        """Fetches ordered chatbot channel IDs for a single guild."""
+        async with self.db.cursor() as cursor:
+            await cursor.execute(
+                "SELECT channel_id FROM guild_chatbot_channels "
+                "WHERE guild_id = ? ORDER BY position ASC, created_at ASC",
+                (guild_id,),
+            )
+            return [int(row[0]) for row in await cursor.fetchall()]
+
+    async def set_chatbot_channels(self, guild_id: int, channel_ids: List[int]) -> List[int]:
+        """Replaces the ordered list of chatbot channels for a guild and syncs legacy guild_settings.cbc."""
+        unique_ids: List[int] = []
+        seen = set()
+        for cid in channel_ids:
+            if cid is None:
+                continue
+            int_id = int(cid)
+            if int_id not in seen:
+                seen.add(int_id)
+                unique_ids.append(int_id)
+
+        async with self.db.cursor() as cursor:
+            await cursor.execute(
+                "SELECT channel_id, mode FROM guild_chatbot_channels WHERE guild_id = ?",
+                (guild_id,),
+            )
+            existing_modes = {int(row[0]): row[1] for row in await cursor.fetchall()}
+
+            await cursor.execute(
+                "DELETE FROM guild_chatbot_channels WHERE guild_id = ?",
+                (guild_id,),
+            )
+            for position, ch_id in enumerate(unique_ids):
+                await cursor.execute(
+                    "INSERT INTO guild_chatbot_channels (guild_id, channel_id, position, mode) "
+                    "VALUES (?, ?, ?, ?)",
+                    (guild_id, ch_id, position, existing_modes.get(ch_id, "mention")),
+                )
+
+            await cursor.execute(
+                "SELECT cbc_enabled FROM guild_settings WHERE guild_id = ?",
+                (guild_id,),
+            )
+            row = await cursor.fetchone()
+            cbc_enabled = bool(row[0]) if row else False
+            legacy_cbc = unique_ids[0] if (cbc_enabled and unique_ids) else None
+
+            await cursor.execute(
+                "INSERT INTO guild_settings (guild_id, cbc) VALUES (?, ?) "
+                "ON CONFLICT(guild_id) DO UPDATE SET cbc = excluded.cbc",
+                (guild_id, legacy_cbc),
+            )
+            await self.db.commit()
+
+        return unique_ids
+
+    async def set_chatbot_enabled(self, guild_id: int, enabled: bool) -> int:
+        """Toggles the chatbot channels feature on/off without removing saved channels."""
+        enabled_int = 1 if enabled else 0
+        async with self.db.cursor() as cursor:
+            await cursor.execute(
+                "SELECT channel_id FROM guild_chatbot_channels "
+                "WHERE guild_id = ? ORDER BY position ASC, created_at ASC LIMIT 1",
+                (guild_id,),
+            )
+            first_row = await cursor.fetchone()
+            legacy_cbc = int(first_row[0]) if (enabled_int and first_row) else None
+
+            await cursor.execute(
+                "INSERT INTO guild_settings (guild_id, cbc_enabled, cbc) VALUES (?, ?, ?) "
+                "ON CONFLICT(guild_id) DO UPDATE SET cbc_enabled = excluded.cbc_enabled, cbc = excluded.cbc",
+                (guild_id, enabled_int, legacy_cbc),
+            )
+            await self.db.commit()
+
+        return enabled_int
+
+    async def get_all_guild_settings(self) -> List[dict]:
         """Fetches all guild settings from the database during bot startup."""
+        channels_by_guild = await self.get_all_chatbot_channels()
         async with self.db.cursor() as cursor:
             await cursor.execute("SELECT * FROM guild_settings")
-            return await cursor.fetchall()
+            rows = await cursor.fetchall()
+            results: List[dict] = []
+            for row in rows:
+                data = dict(row)
+                gid = int(data["guild_id"])
+                data["cbc_channels"] = channels_by_guild.get(gid, [])
+                results.append(data)
+            return results
 
     async def get_guild_settings(self, guild_id: int) -> Optional[dict]:
         """Fetches live settings for a specific guild from the database."""
         async with self.db.cursor() as cursor:
             await cursor.execute("SELECT * FROM guild_settings WHERE guild_id = ?", (guild_id,))
             row = await cursor.fetchone()
-            if row:
-                data = dict(row)
-                data.pop("guild_id", None)
-                return data
-            return None
+            if not row:
+                return None
+            data = dict(row)
+            data.pop("guild_id", None)
+        data["cbc_channels"] = await self.get_chatbot_channels(guild_id)
+        return data
 
     async def initialize_default_guild_settings(self, guild_id: int) -> None:
         """Inserts default settings for a newly joined or unconfigured guild."""
-        defaults = DefaultSettings.get_defaults_dict()
+        defaults = {
+            k: v for k, v in DefaultSettings.get_defaults_dict().items()
+            if k != "cbc_channels"
+        }
         columns = ["guild_id"] + list(defaults.keys())
         placeholders = ", ".join(["?"] * len(columns))
         col_names = ", ".join(columns)
@@ -451,7 +572,7 @@ class DatabaseManager:
     async def update_guild_setting(self, guild_id: int, key: str, value) -> None:
         """Updates a specific guild setting column dynamically."""
         allowed_keys = {
-            "prefix", "cbc", "log_channel", "llm_primary", "llm_backup1", 
+            "prefix", "cbc", "cbc_enabled", "log_channel", "llm_primary", "llm_backup1", 
             "llm_backup2", "llm_backup3", "llm_timeout", "reply_ping",
             "is_premium", "custom_prompt", "byok_gemini_key", "byok_xai_key", 
             "byok_openai_key", "byok_anthropic_key", "byok_deepseek_key", "byok_glm_key",
@@ -1750,15 +1871,23 @@ class DatabaseManager:
         """Aggregates deep forensic intelligence for a specific Discord server."""
         async with self.db.cursor() as cursor:
             # 1. Guild Settings
-            await cursor.execute("SELECT prefix, cbc, log_channel, is_premium, llm_primary, custom_prompt FROM guild_settings WHERE guild_id = ?", (guild_id,))
+            await cursor.execute("SELECT prefix, cbc, cbc_enabled, log_channel, is_premium, llm_primary, custom_prompt FROM guild_settings WHERE guild_id = ?", (guild_id,))
             s_row = await cursor.fetchone()
+            await cursor.execute(
+                "SELECT channel_id FROM guild_chatbot_channels "
+                "WHERE guild_id = ? ORDER BY position ASC, created_at ASC",
+                (guild_id,),
+            )
+            cbc_channels = [int(r[0]) for r in await cursor.fetchall()]
             settings = {
                 "prefix": s_row[0] if s_row else "!",
                 "cbc": s_row[1] if s_row else None,
-                "log_channel": s_row[2] if s_row else None,
-                "is_premium": bool(s_row[3]) if s_row else False,
-                "llm_primary": s_row[4] if s_row else "gemini",
-                "custom_prompt": s_row[5] if s_row else None
+                "cbc_enabled": bool(s_row[2]) if s_row else False,
+                "cbc_channels": cbc_channels,
+                "log_channel": s_row[3] if s_row else None,
+                "is_premium": bool(s_row[4]) if s_row else False,
+                "llm_primary": s_row[5] if s_row else "gemini",
+                "custom_prompt": s_row[6] if s_row else None
             }
 
             # 2. Join Event

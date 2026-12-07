@@ -306,7 +306,24 @@ class AI(commands.Cog):
     
     async def _get_chat_history(self, ctx: commands.Context, channel_id: int, message_count: int, max_age_minutes: typing.Optional[int] = 45) -> list:
         message_list = []
-        channel = await commands.TextChannelConverter().convert(ctx, str(channel_id))
+        channel = None
+        ctx_channel = getattr(ctx, "channel", None)
+        if ctx_channel is not None and getattr(ctx_channel, "id", None) == channel_id:
+            channel = ctx_channel
+        if channel is None:
+            ctx_guild = getattr(ctx, "guild", None)
+            if ctx_guild is not None and hasattr(ctx_guild, "get_channel_or_thread"):
+                channel = ctx_guild.get_channel_or_thread(channel_id)
+        if channel is None and hasattr(self.bot, "get_channel"):
+            channel = self.bot.get_channel(channel_id)
+        if channel is None and hasattr(self.bot, "fetch_channel"):
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except Exception as e:
+                logger.error(f"Failed to resolve channel {channel_id} for history: {e}")
+                return []
+        if channel is None or not hasattr(channel, "history"):
+            return []
         guild = getattr(channel, "guild", getattr(ctx, "guild", None))
         member_cache = {}
         now = discord.utils.utcnow()
@@ -547,9 +564,12 @@ class AI(commands.Cog):
         guild_id = message.guild.id if message.guild else None
         
         is_summoned = channel_id in self.active_summons
-        is_chatbot_channel = bool(guild_id and self.bot.settings_cache.get(guild_id, {}).get("cbc") == channel_id)
+        guild_settings = self.bot.settings_cache.get(guild_id, {}) if guild_id else {}
+        is_chatbot_channel = bool(
+            guild_id and channel_id in DefaultSettings.get_active_chatbot_channels(guild_settings)
+        )
 
-        # 1. Must be in either the designated chatbot channel (CBC) OR actively summoned
+        # 1. Must be in either a designated chatbot channel (CBC) OR actively summoned
         if not is_chatbot_channel and not is_summoned:
             return False, is_summoned, is_chatbot_channel
 
