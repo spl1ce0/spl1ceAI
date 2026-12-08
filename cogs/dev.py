@@ -320,7 +320,9 @@ class Dev(cmds.Cog):
             await ctx.message.add_reaction(Emojis.ERROR)
             return
         
-        try: 
+        try:
+            if guild is not None:
+                self.bot.tree.copy_global_to(guild=guild)
             await self.bot.tree.sync(guild=guild)
             await ctx.message.add_reaction(Emojis.SUCCESS)
         except Exception as e:

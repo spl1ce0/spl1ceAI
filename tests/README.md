@@ -8,8 +8,11 @@ Automated unit tests using Python's built-in `unittest` module.
 * **`test_command_limits.py`**: Walks every cog under `cogs/` and validates all hybrid/app commands, parameters, choices, and serialized payloads against Discord's length and naming limits.
 * **`test_db.py`**: Runs `DatabaseManager.initialize()`, `initialize_default_guild_settings()`, chatbot channel CRUD/toggle operations, and legacy `cbc` migration against a temporary SQLite database via `asqlite`.
 * **`test_idea.py`**: Covers title/body formatting, GitHub REST API issue & label handling (`cogs/utils/github.py`), owner-only gating and replies for `!idea` (`cogs/dev.py`), and `ErrorHandler` integration (`cogs/errors.py`) with mocked HTTP calls.
+* **`test_testing_workflow.py`**: Covers `DB_PATH`, `DEV_GUILD_ID`, `WEBHOOK_PORT`/`PORT` (including disabling with `0`), and `!commands sync local` copying global commands before syncing.
 
 ## Running
+
+Tests also run automatically in GitHub Actions (`.github/workflows/test.yml`) on pushes and pull requests to `main`.
 
 ```bash
 python3 -m unittest discover -s tests -v
