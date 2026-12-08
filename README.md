@@ -69,11 +69,16 @@ python3 bot.py
 
 ## ⚙️ Configuration (`.env`)
 
-Names below are the ones `os.getenv` actually reads. `.env.example` lists the core Discord, AI, Polar (`POLAR_ACCESS_TOKEN`, `POLAR_PRODUCT_ID`, `POLAR_WEBHOOK_SECRET`), and GitHub (`GITHUB_TOKEN`) keys, still lists `PORT`, and omits `POLAR_ORGANIZATION_SLUG`, DeepSeek, and GLM. The process does not read `PORT`. The billing HTTP server binds `DefaultSettings.WEBHOOK_PORT` (`8080` in `cogs/utils/constants.py`).
+Names below are the ones `os.getenv` actually reads. You can also point `ENV_FILE` to an alternate file (such as `.env.test`) to run a local test bot alongside production without clashing on `bot.db` or port `8080`.
 
 | Variable | Description |
 | :--- | :--- |
 | `DISCORD_TOKEN` | Discord bot token. Required. The process exits the start path if this is missing. |
+| `ENV_FILE` | Optional path to a `.env` file to load instead of `.env` (e.g., `.env.test`). |
+| `DB_PATH` | Optional SQLite database path. Defaults to `bot.db` (e.g., set `bot_test.db` for a test bot). |
+| `WEBHOOK_PORT` or `PORT` | Optional HTTP port for the Polar webhook & dashboard API server. Defaults to `8080`; set to `0` to disable the server in test mode. |
+| `DEV_GUILD_ID` | Optional Discord server ID. When set, global slash commands and context menus are copied and synced to that server immediately on startup. |
+| `ALLOW_BRANCH_UPDATE` | Optional (`1` / `true`). Enables `!update bot <pr_or_branch>` on test bots (e.g. `!update bot 19` or `!update bot fix/quote-command`). Leave unset on production so `!update bot` stays locked to `main`. |
 | `GEMINI_API_KEY` | Google Gemini key for the hosted pipeline. |
 | `GEMINI_PROXY_URL` or `GEMINI_BASE_URL` | Optional Gemini client base URL. `GEMINI_PROXY_URL` is checked first. |
 | `OPENAI_API_KEY` | OpenAI key (BYOK and the OpenAI image fallback). |

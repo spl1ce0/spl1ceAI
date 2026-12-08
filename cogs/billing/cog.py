@@ -1,6 +1,7 @@
 import discord
 from discord.ext import commands
 from discord import ui
+import os
 import typing
 import logging
 from cogs.utils.constants import Emojis, DefaultSettings
@@ -8,6 +9,27 @@ from cogs.billing.service import PolarBillingService
 from cogs.billing.webhook import PolarWebhookServer
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_webhook_port() -> int:
+    """Resolves the Polar/Dashboard HTTP port from WEBHOOK_PORT, PORT, or DefaultSettings.
+
+    Setting WEBHOOK_PORT=0 disables the embedded HTTP server (useful for local test bots).
+    """
+    default_port = int(getattr(DefaultSettings, "WEBHOOK_PORT", 8080))
+    raw = os.getenv("WEBHOOK_PORT")
+    if raw is None or not raw.strip():
+        raw = os.getenv("PORT")
+    if raw is None or not raw.strip():
+        return default_port
+    try:
+        port = int(raw.strip())
+        if port < 0 or port > 65535:
+            raise ValueError("port out of range")
+        return port
+    except ValueError:
+        logger.warning(f"Invalid WEBHOOK_PORT/PORT value {raw!r}; falling back to {default_port}.")
+        return default_port
 
 
 class BYOKModal(ui.Modal, title="Link Custom API Keys"):
@@ -280,12 +302,19 @@ class Billing(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.billing_service = PolarBillingService()
-        port = int(getattr(DefaultSettings, "WEBHOOK_PORT", 8080))
-        self.webhook_server = PolarWebhookServer(bot, self.billing_service, port=port)
+        self.webhook_port = resolve_webhook_port()
+        self.webhook_server = (
+            PolarWebhookServer(bot, self.billing_service, port=self.webhook_port)
+            if self.webhook_port > 0
+            else None
+        )
 
     async def cog_load(self):
         """Starts the webhook server and syncs active subscriptions when the cog loads."""
-        await self.webhook_server.start()
+        if self.webhook_server is not None:
+            await self.webhook_server.start()
+        else:
+            logger.info("Webhook server disabled (WEBHOOK_PORT=0).")
         try:
             await self.billing_service.sync_active_subscriptions(self.bot)
         except Exception as e:
@@ -293,7 +322,8 @@ class Billing(commands.Cog):
 
     async def cog_unload(self):
         """Stops the webhook server cleanly on cog unload."""
-        await self.webhook_server.stop()
+        if self.webhook_server is not None:
+            await self.webhook_server.stop()
 
     @commands.hybrid_command(name="premium", aliases=["subscribe", "plan", "upgrade"])
     @commands.guild_only()
