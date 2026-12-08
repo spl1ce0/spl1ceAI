@@ -129,8 +129,12 @@ class Spl1ceAI(commands.AutoShardedBot):
                 duration = end_time - data['start_time']
 
                 action = data.get('action', 'restart')
+                target_label = data.get('target_label')
                 if action == 'update':
-                    confirmation_text = f"✅ **Bot updated successfully!** Back online in `{duration:.2f}s`"
+                    if target_label and target_label != 'main':
+                        confirmation_text = f"✅ **Bot updated to {target_label}!** Back online in `{duration:.2f}s`"
+                    else:
+                        confirmation_text = f"✅ **Bot updated successfully!** Back online in `{duration:.2f}s`"
                 else:
                     confirmation_text = f"🚀 Back online! Boot time: `{duration:.2f}s`"
 
