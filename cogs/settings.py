@@ -1429,7 +1429,7 @@ class SettingsView(ui.LayoutView):
         container = LogsSettingsContainer(self.guild_settings, self.guild, self.bot, self, log_page=log_page)
         self.add_item(container)
 
-    async def render_plan(self, interaction: discord.Interaction, page_idx: typing.Optional[int] = None):
+    async def render_plan(self, interaction: discord.Interaction, page_idx: Optional[int] = None):
         if page_idx is not None:
             self.plan_page_idx = page_idx
 
