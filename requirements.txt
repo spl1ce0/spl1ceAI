@@ -19,6 +19,5 @@ Pillow
 openai
 anthropic
 xai-sdk
-pilmoji
 psutil
 matplotlib

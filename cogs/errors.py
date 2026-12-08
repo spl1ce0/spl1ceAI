@@ -25,6 +25,7 @@ from cogs.utils.exceptions import (
     MediaDownloadError,
     GitHubError,
     GitHubConfigError,
+    QuoteError,
 )
 
 logger = logging.getLogger(__name__)
@@ -223,6 +224,14 @@ def build_github_error_card(error: GitHubError) -> ErrorCardView:
     )
 
 
+def build_quote_error_card(error: QuoteError) -> ErrorCardView:
+    return ErrorCardView(
+        title="⚠️ Could Not Create Quote",
+        description=str(error),
+        details="-# Reply to a message with `!quote`, pass a message link/ID, or right-click a message → Apps → Quote."
+    )
+
+
 # =========================================================================
 # --- ERROR HANDLER COG ---
 # =========================================================================
@@ -286,6 +295,8 @@ class ErrorHandler(commands.Cog):
             view = build_tool_error_card(error)
         elif isinstance(error, GitHubError):
             view = build_github_error_card(error)
+        elif isinstance(error, QuoteError):
+            view = build_quote_error_card(error)
         else:
             # Uncaught slash command error
             logger.error(f"Slash command error [{incident_id}]: {error}", exc_info=error)
@@ -397,6 +408,8 @@ class ErrorHandler(commands.Cog):
             view = build_tool_error_card(error)
         elif isinstance(error, GitHubError):
             view = build_github_error_card(error)
+        elif isinstance(error, QuoteError):
+            view = build_quote_error_card(error)
         else:
             logger.error(f"Prefix command error [{incident_id}]: {error}", exc_info=error)
             view = build_unexpected_card(incident_id)
