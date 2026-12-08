@@ -13,11 +13,28 @@ from dotenv import load_dotenv
 import os
 from cogs.utils.constants import DefaultSettings
 
-load_dotenv()
+load_dotenv(os.getenv("ENV_FILE") or None)
 
 TEST_GUILD_ID = 1027212609608491148
 
 log = logging.getLogger(__name__)
+
+
+def resolve_db_path() -> str:
+    """Returns the SQLite database path from DB_PATH (default: 'bot.db')."""
+    return (os.getenv("DB_PATH") or "").strip() or "bot.db"
+
+
+def resolve_dev_guild_id() -> Optional[int]:
+    """Returns the optional guild ID configured for instant slash-command sync on startup."""
+    raw = (os.getenv("DEV_GUILD_ID") or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        log.warning(f"Ignoring invalid DEV_GUILD_ID value: {raw!r}")
+        return None
 
 
 async def get_prefix(bot, message):
@@ -53,7 +70,8 @@ class Spl1ceAI(commands.AutoShardedBot):
         self.start_time = datetime.datetime.now(datetime.timezone.utc)
 
     async def setup_hook(self) -> None:
-        self.db = await asqlite.connect("bot.db")
+        db_path = resolve_db_path()
+        self.db = await asqlite.connect(db_path)
         from cogs.utils.db import DatabaseManager
         self.db_manager = DatabaseManager(self.db)
         
@@ -83,6 +101,13 @@ class Spl1ceAI(commands.AutoShardedBot):
         for extension in self.initial_extensions:
             log.info(f"Extension {extension} loaded")
             await self.load_extension(extension)
+
+        dev_guild_id = resolve_dev_guild_id()
+        if dev_guild_id is not None:
+            dev_guild = discord.Object(id=dev_guild_id)
+            self.tree.copy_global_to(guild=dev_guild)
+            synced = await self.tree.sync(guild=dev_guild)
+            log.info(f"Synced {len(synced)} app command(s) to dev guild {dev_guild_id}.")
         
 
     async def handle_restart_reaction(self, data):
@@ -104,8 +129,12 @@ class Spl1ceAI(commands.AutoShardedBot):
                 duration = end_time - data['start_time']
 
                 action = data.get('action', 'restart')
+                target_label = data.get('target_label')
                 if action == 'update':
-                    confirmation_text = f"✅ **Bot updated successfully!** Back online in `{duration:.2f}s`"
+                    if target_label and target_label != 'main':
+                        confirmation_text = f"✅ **Bot updated to {target_label}!** Back online in `{duration:.2f}s`"
+                    else:
+                        confirmation_text = f"✅ **Bot updated successfully!** Back online in `{duration:.2f}s`"
                 else:
                     confirmation_text = f"🚀 Back online! Boot time: `{duration:.2f}s`"
 

@@ -9,8 +9,11 @@ Automated unit tests using Python's built-in `unittest` module.
 * **`test_db.py`**: Runs `DatabaseManager.initialize()`, `initialize_default_guild_settings()`, chatbot channel CRUD/toggle operations, and legacy `cbc` migration against a temporary SQLite database via `asqlite`.
 * **`test_idea.py`**: Covers title/body formatting, GitHub REST API issue & label handling (`cogs/utils/github.py`), owner-only gating and replies for `!idea` (`cogs/dev.py`), and `ErrorHandler` integration (`cogs/errors.py`) with mocked HTTP calls.
 * **`test_quote.py`**: Covers quote emoji tokenization, text/embed/sticker/forward extraction, async emoji/avatar prefetching, Pillow card rendering & auto-scaling (`cogs/utils/quote_card.py`), message link/DM/permission checks, `Quote` context menu registration (`cogs/fun.py`), and `QuoteError` rendering in `cogs/errors.py`.
+* **`test_testing_workflow.py`**: Covers `DB_PATH`, `DEV_GUILD_ID`, `WEBHOOK_PORT`/`PORT` (including disabling with `0`), `!update bot [target]` PR/branch target parsing and prod-lock gating, and `!commands sync local` copying global commands before syncing.
 
 ## Running
+
+Tests also run automatically in GitHub Actions (`.github/workflows/test.yml`) on pushes and pull requests to `main`.
 
 ```bash
 python3 -m unittest discover -s tests -v

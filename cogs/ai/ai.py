@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import datetime
+import typing
 from abc import ABC, abstractmethod
 import discord
 from google.genai import types

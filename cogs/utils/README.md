@@ -17,7 +17,7 @@ This package contains shared system infrastructure, asynchronous database manage
 
 ## 🗄️ Database Tables (`bot.db`)
 
-`bot.py` opens `asqlite.connect("bot.db")`, so the file is created in the process working directory (the repo root when you run `python3 bot.py` from there).
+`bot.py` opens `asqlite.connect(resolve_db_path())` (defaults to `bot.db`, overridable via `DB_PATH`), so the file is created in the process working directory unless an absolute path is set.
 
 | Table Name | Description | Key Columns |
 | :--- | :--- | :--- |

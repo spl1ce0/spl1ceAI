@@ -9,6 +9,7 @@ from discord import ui
 import typing
 from typing import Optional
 import logging
+import re
 import subprocess
 import os
 import asyncio
@@ -20,6 +21,56 @@ import io
 
 
 logger = logging.getLogger(__name__)
+
+_PR_TARGET_RE = re.compile(
+    r"^(?:#|pr/?#?|https?://github\.com/[^/\s]+/[^/\s]+/pull/)?([0-9]+)/?$",
+    re.IGNORECASE,
+)
+_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+
+
+def is_branch_update_allowed() -> bool:
+    """Returns True when ALLOW_BRANCH_UPDATE enables pulling PRs/branches on this bot."""
+    return os.getenv("ALLOW_BRANCH_UPDATE", "").strip().lower() in ("1", "true", "yes")
+
+
+def parse_update_target(
+    raw_target: Optional[str],
+    *,
+    allow_non_main: bool,
+) -> tuple[str, str, str]:
+    """Parses `!update bot [target]` into (mode, ref, display_label).
+
+    Supported targets:
+    - Omitted / `main` -> ('branch', 'main', 'main')
+    - PR number (`19`, `#19`, `pr19`, `pr/19`, or GitHub PR URL) -> ('pr', '19', 'PR #19')
+    - Branch name (`fix/quote-command`) -> ('branch', 'fix/quote-command', 'branch `fix/quote-command`')
+    """
+    cleaned = (raw_target or "").strip().strip("<>")
+    if not cleaned or cleaned == "main":
+        return "branch", "main", "main"
+
+    if not allow_non_main:
+        raise ValueError(
+            "This bot is locked to `main`. Set `ALLOW_BRANCH_UPDATE=1` in `.env` on test bots to pull PRs or branches."
+        )
+
+    pr_match = _PR_TARGET_RE.match(cleaned)
+    if pr_match:
+        pr_num = str(int(pr_match.group(1)))
+        return "pr", pr_num, f"PR #{pr_num}"
+
+    if (
+        _BRANCH_NAME_RE.match(cleaned)
+        and ".." not in cleaned
+        and "//" not in cleaned
+        and not cleaned.endswith(("/", ".lock", "."))
+    ):
+        return "branch", cleaned, f"branch `{cleaned}`"
+
+    raise ValueError(
+        "Invalid update target. Pass a PR number (e.g. `19` or `#19`), a branch name, or omit to pull `main`."
+    )
 
 
 class Dev(cmds.Cog):
@@ -177,24 +228,60 @@ class Dev(cmds.Cog):
 
     @update.command(name='bot', aliases=['core', 'app'])
     @cmds.is_owner()
-    async def update_bot(self, ctx: Context):
-        """Runs the update.sh script to pull latest changes and restart the bot."""
+    async def update_bot(self, ctx: Context, target: Optional[str] = None):
+        """Pulls latest main (or a specific PR/branch on test bots) and restarts the bot."""
+        try:
+            mode, ref, label = parse_update_target(
+                target,
+                allow_non_main=is_branch_update_allowed(),
+            )
+        except ValueError as e:
+            await ctx.message.add_reaction(Emojis.ERROR)
+            await ctx.reply(f"{Emojis.ERROR} {e}", mention_author=False)
+            return
+
         await ctx.message.add_reaction(Emojis.RELOAD)
-        status_msg = await ctx.reply("🔄 **Updating bot...** Pulling latest code and dependencies.", mention_author=False)
+        status_msg = await ctx.reply(
+            f"🔄 **Updating bot ({label})...** Pulling code and dependencies.",
+            mention_author=False,
+        )
 
         data = {
             'channel_id': ctx.channel.id,
             'message_id': ctx.message.id,
             'status_message_id': status_msg.id,
             'action': 'update',
+            'target_label': label,
             'start_time': time.time()
         }
         await self.bot.db_manager.save_system_state('restart_info', json.dumps(data))
 
         try:
-            await asyncio.create_subprocess_exec('./update.sh')
+            env = {**os.environ, 'BOT_PID': str(os.getpid())}
+            proc = await asyncio.create_subprocess_exec(
+                './update.sh',
+                mode,
+                ref,
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await proc.communicate()
+
+            if proc.returncode != 0:
+                await self.bot.db_manager.delete_system_state('restart_info')
+                try:
+                    await ctx.message.remove_reaction(Emojis.RELOAD, self.bot.user)
+                except Exception:
+                    pass
+                await ctx.message.add_reaction(Emojis.ERROR)
+                err_msg = (stderr or stdout).decode(errors='replace').strip()[-1000:]
+                await status_msg.edit(
+                    content=f"❌ **Bot update failed ({label}):**\n```\n{err_msg or 'update.sh exited with an error.'}\n```"
+                )
         except Exception as e:
             logger.error(f"Failed to start update process: {e}")
+            await self.bot.db_manager.delete_system_state('restart_info')
             try:
                 await ctx.message.remove_reaction(Emojis.RELOAD, self.bot.user)
             except Exception:
@@ -320,7 +407,9 @@ class Dev(cmds.Cog):
             await ctx.message.add_reaction(Emojis.ERROR)
             return
         
-        try: 
+        try:
+            if guild is not None:
+                self.bot.tree.copy_global_to(guild=guild)
             await self.bot.tree.sync(guild=guild)
             await ctx.message.add_reaction(Emojis.SUCCESS)
         except Exception as e:
