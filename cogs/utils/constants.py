@@ -108,6 +108,8 @@ class ErrorMessages:
     QUOTE_LINK_FETCH_FAILED = "Could not fetch the message from the provided link. Make sure the bot has access to that channel."
     QUOTE_ID_FETCH_FAILED = "Could not find a message with that ID in this channel."
     QUOTE_INVALID_FORMAT = "Invalid message ID or link format."
+    QUOTE_NO_PERMISSION = "You don't have permission to quote messages from that channel."
+    QUOTE_RENDER_FAILED = "Failed to generate the quote card image. Please try again."
 
     @staticmethod
     def quote_fetch_error(error_msg: str) -> str:
@@ -117,8 +119,8 @@ class ErrorMessages:
     def quote_gen_failed(error_msg: str) -> str:
         return f"{Emojis.ERROR} Failed to generate quote card image: `{error_msg}`"
 
-    QUOTE_ATTACHMENT_PLACEHOLDER = "*(Image/Attachment)*"
-    QUOTE_NO_TEXT_PLACEHOLDER = "*(No text)*"
+    QUOTE_ATTACHMENT_PLACEHOLDER = "(Image / Attachment)"
+    QUOTE_NO_TEXT_PLACEHOLDER = "(No text)"
 
     # YouTube downloader errors
     YT_INVALID_URL = f"{Emojis.WARNING} Invalid YouTube URL. Please provide a valid link."

@@ -109,3 +109,12 @@ class GitHubAPIError(GitHubError):
         self.status = status
 
 
+# =========================================================================
+# --- QUOTE ERRORS ---
+# =========================================================================
+
+class QuoteError(BotError):
+    """Raised when a quote target cannot be resolved or rendered."""
+    pass
+
+
