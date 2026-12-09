@@ -1226,8 +1226,7 @@ class ResponseHandler:
                 ):
                     _flush()
                 eq_counter += 1
-                desc = (seg.content or "Math equation").strip()[:1024]
-                current["items"].append(("image", seg.image_bytes, f"equation_{eq_counter}.png", desc))
+                current["items"].append(("image", seg.image_bytes, f"equation_{eq_counter}.png"))
                 current["files"] += 1
                 current["components"] += 2
 
@@ -1241,7 +1240,7 @@ class ResponseHandler:
                 )
             ):
                 _flush()
-            current["items"].append(("image", img_bytes, img_filename or "generated_image.png", "Generated image"))
+            current["items"].append(("image", img_bytes, img_filename or "generated_image.png"))
             current["files"] += 1
             current["components"] += 2
 
@@ -1284,12 +1283,12 @@ class ResponseHandler:
                 if item[0] == "text":
                     view.add_item(discord.ui.TextDisplay(item[1]))
                 else:
-                    _, img_bytes, filename, desc = item
+                    _, img_bytes, filename = item
                     file_obj = discord.File(io.BytesIO(img_bytes), filename=filename)
                     files.append(file_obj)
                     view.add_item(
                         discord.ui.MediaGallery(
-                            discord.MediaGalleryItem(media=file_obj, description=desc)
+                            discord.MediaGalleryItem(media=file_obj)
                         )
                     )
             built_pages.append((view, files))

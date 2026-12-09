@@ -200,9 +200,11 @@ class TestResponseHandlerMathDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertIn("when ζ < 1 it oscillates.", children[4].content)
         self.assertIn("-# Gemini 3.8 Flash", children[4].content)
 
-        # Verify serialized payload stays under Discord's V2 limits
+        # Verify serialized payload stays under Discord's V2 limits and omits ALT descriptions
         payload = view.to_components()
         self.assertEqual([c["type"] for c in payload], [10, 12, 10, 12, 10])
+        self.assertNotIn("description", payload[1]["items"][0])
+        self.assertNotIn("description", payload[3]["items"][0])
         self.assertLessEqual(view.total_children_count, 40)
 
     async def test_failed_block_render_falls_back_to_unicode_plain_message(self):
