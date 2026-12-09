@@ -7,7 +7,8 @@ This package manages LLM calls, the hosted two-model failover list, weekly token
 ## 📁 Files & Structure
 
 * **`cog.py` (`AI`)**: Discord cog. Slash names are `quota`, `ask`, `summarize`, and `summon`. Prefix aliases: `quota` → `usage`, `aiquota`, `budget`; `ask` → `llm`, `ai`; `summarize` → `tldr`, `aint_readin_allat`. Also listens on `on_message`. Checks weekly quotas and writes `ai_telemetry`.
-* **`ai.py`**: Provider clients, prompt assembly (including a server custom prompt when Premium or BYOK applies), the failover loop in `ModelManager.execute`, per-model token/image cost fields from `models.json`, and reply chunking.
+* **`ai.py`**: Provider clients, prompt assembly (including a server custom prompt when Premium or BYOK applies), the failover loop in `ModelManager.execute`, per-model token/image cost fields from `models.json`, and reply formatting/chunking.
+* **`math_renderer.py`**: Hybrid math formatter (`latex_to_unicode`, `render_latex_to_png`, `render_math_segments`). Converts inline `$...$` / `\(...\)` expressions to Unicode (preserving code spans and currency amounts) and renders display `$$...$$` / `\[...\]` equations locally to dark-mode PNGs via `matplotlib` mathtext (`Agg`) + Pillow, falling back to Unicode on unsupported LaTeX environments.
 * **`models.json`**: Catalog of provider, model id, vision/search/image flags, and prices. Providers present in the file: Google Gemini, OpenAI, Anthropic, xAI, DeepSeek, and Z.ai GLM. The hosted order is the top-level `pipeline` array.
 
 ---
@@ -80,11 +81,12 @@ Free history is 5 messages on `/ask` and 15 on chatbot mentions, not a 5–10 wi
 ### 2. `ContextManager`
 * History length is chosen by the cog (5, 15, or 30). `_get_chat_history` stops once a message is older than 45 minutes (`max_age_minutes=45`) because `channel.history` is newest-first.
 * Authors are resolved to `discord.Member` when the guild cache or `fetch_member` succeeds, so the prompt can use the server display name.
-* Lines look like `[User: DisplayName] (replying to OtherName): text` or `[You (BotName)]: text`. The replied-to body is not copied in again.
+* Lines look like `[User: DisplayName] (replying to OtherName): text` or `[You (BotName)]: text`. The replied-to body is not copied in again. When `message.content` is empty on a Components V2 message (such as a bot math reply), `_extract_message_text` reads `TextDisplay` contents and `MediaGalleryItem` descriptions so the model retains continuity.
 * `enable_vision` gates image bytes. Text files are still read as UTF-8. Image suffixes include `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.heic`, `.bmp`. Text suffixes include `.txt`, `.py`, `.js`, `.ts`, `.json`, `.csv`, `.md`, `.html`, `.css`, `.yml`, `.yaml`, `.ini`, `.xml`, `.log`, `.sh`, `.bat`, `.sql`, plus `text/*`, JSON, and JavaScript content types.
 * `HISTORY_ATTACHMENT_LIMIT = 3` limits how many recent history messages are scanned for attachments when vision is on.
 
 ### 3. `ResponseHandler`
-* `split_text_into_chunks` defaults to 1,950 characters and tries to keep fenced code blocks intact, then keeps the footer inside Discord's 2,000-character message limit.
-* The last chunk can append a footer from `footer_show_icon`, `footer_show_name`, `footer_show_tokens`, and `footer_show_latency`. Those columns default to off.
+* Runs `render_math_segments` on text replies: replies without rendered block equations stay plain Discord messages (with inline math converted to Unicode); replies with rendered block equations are delivered as Discord Components V2 (`ui.LayoutView`) interleaving `ui.TextDisplay` and `ui.MediaGallery` equation PNGs in-place (`_build_v2_pages`), respecting Discord's 4,000-char, 10-attachment, and 40-component limits per message.
+* `split_text_into_chunks` defaults to 1,950 characters and tries to keep fenced code blocks intact, then keeps the footer inside Discord's 2,000-character message limit for plain replies.
+* The last chunk/page can append a footer from `footer_show_icon`, `footer_show_name`, `footer_show_tokens`, and `footer_show_latency`. Those columns default to off.
 * Discord reply routing for both interactions and messages.
