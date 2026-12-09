@@ -23,6 +23,7 @@ from cogs.utils.exceptions import (
     AIConfigurationError
 )
 from cogs.utils.constants import Emojis, DefaultSettings
+from .math_renderer import MathSegment, render_math_segments
 
 logger = logging.getLogger(__name__)
 
@@ -936,6 +937,40 @@ class ContextManager:
         return 'image/jpeg'
 
     @classmethod
+    def _extract_component_text(cls, components) -> str:
+        """Extracts text and equation alt-descriptions from Discord Components V2 messages."""
+        if not components:
+            return ""
+        parts = []
+        for comp in components:
+            text_content = getattr(comp, "content", None)
+            if isinstance(text_content, str) and text_content.strip():
+                parts.append(text_content.strip())
+            items = getattr(comp, "items", None)
+            if items:
+                for item in items:
+                    desc = getattr(item, "description", None)
+                    if isinstance(desc, str) and desc.strip():
+                        parts.append(desc.strip())
+            children = getattr(comp, "children", None)
+            if children:
+                nested = cls._extract_component_text(children)
+                if nested:
+                    parts.append(nested)
+        return "\n".join(parts)
+
+    @classmethod
+    def _extract_message_text(cls, message) -> str:
+        """Returns message.content, or falls back to Components V2 text when content is empty."""
+        content = getattr(message, "content", None) or ""
+        if content.strip():
+            return content
+        components = getattr(message, "components", None)
+        if components:
+            return cls._extract_component_text(components)
+        return ""
+
+    @classmethod
     def format_history(
         cls, 
         message_list: list, 
@@ -956,7 +991,7 @@ class ContextManager:
                 author = msg_guild.get_member(author_id) or author
                 
             sender = getattr(author, "display_name", str(author))
-            content = message.content or ""
+            content = cls._extract_message_text(message)
             
             # Explicitly mark bot's own past responses vs other human users
             is_self = (author_id == bot_id) if bot_id else getattr(author, "bot", False)
@@ -1081,6 +1116,11 @@ class ContextManager:
 
 class ResponseHandler:
     """Manages output formatting, character limit enforcement, and Discord reply delivery."""
+    MAX_V2_TEXT_CHARS = 3850
+    MAX_V2_FILES_PER_MESSAGE = 8
+    MAX_V2_COMPONENTS_PER_MESSAGE = 36
+    MAX_REPLY_CHUNKS = 5
+
     def __init__(self, bot=None):
         self.bot = bot
 
@@ -1119,6 +1159,141 @@ class ResponseHandler:
         if current:
             chunks.append(current)
         return chunks
+
+    def _build_v2_pages(
+        self,
+        segments: typing.List[MathSegment],
+        footer_text: str = "",
+        generated_image: typing.Optional[typing.Tuple[bytes, str]] = None,
+    ) -> typing.List[typing.Tuple[discord.ui.LayoutView, typing.List[discord.File]]]:
+        """Packs interleaved text and equation image segments into Components V2 LayoutViews."""
+        pages = []
+
+        def _new_page():
+            return {"items": [], "chars": 0, "files": 0, "components": 0}
+
+        current = _new_page()
+
+        def _flush():
+            nonlocal current
+            if current["items"]:
+                pages.append(current)
+                current = _new_page()
+
+        def _add_text_piece(text_piece: str):
+            text_piece = text_piece.strip()
+            if not text_piece:
+                return
+            for sub in self.split_text_into_chunks(text_piece, max_chunk_len=self.MAX_V2_TEXT_CHARS):
+                sub = sub.strip()
+                if not sub:
+                    continue
+                can_merge = bool(current["items"] and current["items"][-1][0] == "text")
+                extra_chars = len(sub) + (2 if can_merge else 0)
+                extra_comps = 0 if can_merge else 1
+                if (
+                    current["items"]
+                    and (
+                        current["chars"] + extra_chars > self.MAX_V2_TEXT_CHARS
+                        or current["components"] + extra_comps > self.MAX_V2_COMPONENTS_PER_MESSAGE
+                    )
+                ):
+                    _flush()
+                    can_merge = False
+                    extra_chars = len(sub)
+                    extra_comps = 1
+
+                if can_merge:
+                    prev_kind, prev_text = current["items"][-1]
+                    current["items"][-1] = (prev_kind, f"{prev_text}\n\n{sub}")
+                    current["chars"] += extra_chars
+                else:
+                    current["items"].append(("text", sub))
+                    current["chars"] += extra_chars
+                    current["components"] += 1
+
+        eq_counter = 0
+        for seg in segments:
+            if seg.kind == "text":
+                _add_text_piece(seg.content)
+            elif seg.kind == "equation" and seg.image_bytes:
+                if (
+                    current["items"]
+                    and (
+                        current["files"] + 1 > self.MAX_V2_FILES_PER_MESSAGE
+                        or current["components"] + 2 > self.MAX_V2_COMPONENTS_PER_MESSAGE
+                    )
+                ):
+                    _flush()
+                eq_counter += 1
+                current["items"].append(("image", seg.image_bytes, f"equation_{eq_counter}.png"))
+                current["files"] += 1
+                current["components"] += 2
+
+        if generated_image:
+            img_bytes, img_filename = generated_image
+            if (
+                current["items"]
+                and (
+                    current["files"] + 1 > self.MAX_V2_FILES_PER_MESSAGE
+                    or current["components"] + 2 > self.MAX_V2_COMPONENTS_PER_MESSAGE
+                )
+            ):
+                _flush()
+            current["items"].append(("image", img_bytes, img_filename or "generated_image.png"))
+            current["files"] += 1
+            current["components"] += 2
+
+        _flush()
+
+        if not pages:
+            return []
+
+        truncated = False
+        if len(pages) > self.MAX_REPLY_CHUNKS:
+            pages = pages[:self.MAX_REPLY_CHUNKS]
+            truncated = True
+
+        trailing_notes = []
+        if truncated:
+            trailing_notes.append("-# *(Response truncated due to length)*")
+        if footer_text:
+            trailing_notes.append(f"-# {footer_text}")
+
+        if trailing_notes:
+            note_block = "\n".join(trailing_notes)
+            last_page = pages[-1]
+            if (
+                last_page["items"]
+                and last_page["items"][-1][0] == "text"
+                and last_page["chars"] + 1 + len(note_block) <= 4000
+            ):
+                last_page["items"][-1] = ("text", f"{last_page['items'][-1][1]}\n{note_block}")
+                last_page["chars"] += 1 + len(note_block)
+            elif last_page["chars"] + len(note_block) <= 4000 and last_page["components"] + 1 <= 40:
+                last_page["items"].append(("text", note_block))
+                last_page["chars"] += len(note_block)
+                last_page["components"] += 1
+
+        built_pages: typing.List[typing.Tuple[discord.ui.LayoutView, typing.List[discord.File]]] = []
+        for page in pages:
+            view = discord.ui.LayoutView(timeout=None)
+            files: typing.List[discord.File] = []
+            for item in page["items"]:
+                if item[0] == "text":
+                    view.add_item(discord.ui.TextDisplay(item[1]))
+                else:
+                    _, img_bytes, filename = item
+                    file_obj = discord.File(io.BytesIO(img_bytes), filename=filename)
+                    files.append(file_obj)
+                    view.add_item(
+                        discord.ui.MediaGallery(
+                            discord.MediaGalleryItem(media=file_obj)
+                        )
+                    )
+            built_pages.append((view, files))
+
+        return built_pages
 
     async def orchestrate_reply(self, message_or_ctx, response: AIResponse):
         if response.text and "[IGNORE]" in response.text:
@@ -1202,6 +1377,43 @@ class ResponseHandler:
             footer_text = " • ".join(parts)
             suffix = f"\n-# {footer_text}" if footer_text else ""
 
+            # 5. Hybrid math rendering: inline math -> Unicode, block equations -> interleaved PNGs (Components V2)
+            math_segments: typing.List[MathSegment] = []
+            has_math_images = False
+            try:
+                math_segments, has_math_images = await render_math_segments(clean_text)
+            except Exception as math_err:
+                logger.warning(f"Math rendering failed, falling back to plain text: {math_err}")
+                math_segments = []
+                has_math_images = False
+
+            if has_math_images and math_segments:
+                generated_img = (
+                    (response.image_bytes, response.image_filename or "generated_image.png")
+                    if response.image_bytes
+                    else None
+                )
+                v2_pages = self._build_v2_pages(
+                    math_segments,
+                    footer_text=footer_text,
+                    generated_image=generated_img,
+                )
+                if v2_pages:
+                    for i, (view, files) in enumerate(v2_pages):
+                        if i == 0:
+                            await message_or_ctx.reply(view=view, files=files, mention_author=reply_ping)
+                        else:
+                            if hasattr(message_or_ctx, "channel"):
+                                await message_or_ctx.channel.send(view=view, files=files)
+                            else:
+                                await message_or_ctx.send(view=view, files=files)
+                    return
+
+            if math_segments:
+                rendered_text = "\n".join(seg.content for seg in math_segments if seg.content).strip()
+                if rendered_text:
+                    clean_text = rendered_text
+
             # Split text into chunks that safely fit Discord's 2000-character limit
             chunks = self.split_text_into_chunks(clean_text, max_chunk_len=1950)
             if not chunks:
@@ -1214,8 +1426,8 @@ class ResponseHandler:
                 chunks.extend(sub_chunks)
 
             # Cap total chunks to prevent runaway spam in extreme cases
-            if len(chunks) > 5:
-                chunks = chunks[:5]
+            if len(chunks) > self.MAX_REPLY_CHUNKS:
+                chunks = chunks[:self.MAX_REPLY_CHUNKS]
                 chunks[-1] = chunks[-1] + "\n-# *(Response truncated due to length)*"
 
             chunks[-1] = f"{chunks[-1]}{suffix}"

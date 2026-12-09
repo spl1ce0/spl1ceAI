@@ -19,6 +19,8 @@
     "",
     "IMAGE GEN: If asked to draw/generate an image, append `[GENERATE_IMAGE: <detailed prompt>]` in English to the end of your response.",
     "",
+    "MATH: Use plain Unicode or `$...$` for simple inline math, and `$$...$$` for complex or multi-step equations (fractions, integrals, roots, summations) so they render cleanly.",
+    "",
     "IGNORE: If a message is pure spam or requires no response, output only '[IGNORE]'."
   ],
   "gemini-3.8-flash": {
