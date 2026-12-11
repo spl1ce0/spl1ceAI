@@ -195,6 +195,12 @@ def sanitize_reply_text(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip()
 
 
+def _decode_image_rgba(data: bytes) -> Image.Image:
+    """Decodes raw image bytes to RGBA via Pillow (intended to run off the event loop)."""
+    with Image.open(io.BytesIO(data)) as img:
+        return img.convert("RGBA")
+
+
 async def download_avatar(
     session: Optional[aiohttp.ClientSession],
     url: str,
@@ -208,8 +214,7 @@ async def download_avatar(
             async with session.get(url, timeout=timeout) as response:
                 if response.status == 200:
                     data = await response.read()
-                    with Image.open(io.BytesIO(data)) as img:
-                        return img.convert("RGBA")
+                    return await asyncio.to_thread(_decode_image_rgba, data)
         except Exception as e:
             logger.warning(f"Failed to download avatar from {url}: {e}")
 
@@ -260,8 +265,7 @@ async def fetch_emoji_images(
                 if response.status != 200:
                     return key, None
                 data = await response.read()
-                with Image.open(io.BytesIO(data)) as img:
-                    return key, img.convert("RGBA")
+                return key, await asyncio.to_thread(_decode_image_rgba, data)
         except Exception as e:
             logger.debug(f"Failed to fetch emoji asset {key} from {url}: {e}")
             return key, None

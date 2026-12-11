@@ -1066,36 +1066,49 @@ class ContextManager:
                 if h_msg.attachments:
                     attachments_to_read.extend(h_msg.attachments)
 
-        # 2. Process gathered attachments (de-duplicating by ID)
+        # 2. Filter and de-duplicate attachments by ID, then download concurrently
+        unique_attachments = []
         for att in attachments_to_read:
             att_id = getattr(att, "id", None)
             if att_id:
                 if att_id in processed_ids:
                     continue
                 processed_ids.add(att_id)
-            
+
             # Case A: Image attachment (only process if vision is enabled)
             if cls._is_image(att):
                 if enable_vision:
-                    try:
-                        img_bytes = await att.read()
-                        contents.append({"data": img_bytes, "mime_type": cls._get_mime_type(att)})
-                    except Exception as e:
-                        logger.error(f"Failed to read image attachment {att.filename}: {e}")
-                    
+                    unique_attachments.append(("image", att))
             # Case B: Text / Code attachment (.py, .txt, .json, etc.)
             elif cls._is_text_file(att):
+                unique_attachments.append(("text", att))
+
+        async def _read_attachment(kind: str, att: discord.Attachment):
+            if kind == "image":
                 try:
-                    file_bytes = await att.read()
-                    file_text = file_bytes.decode('utf-8', errors='ignore')
-                    # Prepend/append text file context directly to prompt
-                    contents.append(
-                        f"\n--- Attached File Context: {att.filename} ---\n"
-                        f"{file_text}\n"
-                        f"--------------------------------------------\n"
-                    )
+                    img_bytes = await att.read()
+                    return {"data": img_bytes, "mime_type": cls._get_mime_type(att)}
                 except Exception as e:
-                    logger.error(f"Failed to read text attachment {att.filename}: {e}")
+                    logger.error(f"Failed to read image attachment {att.filename}: {e}")
+                    return None
+            try:
+                file_bytes = await att.read()
+                file_text = file_bytes.decode('utf-8', errors='ignore')
+                # Prepend/append text file context directly to prompt
+                return (
+                    f"\n--- Attached File Context: {att.filename} ---\n"
+                    f"{file_text}\n"
+                    f"--------------------------------------------\n"
+                )
+            except Exception as e:
+                logger.error(f"Failed to read text attachment {att.filename}: {e}")
+                return None
+
+        if unique_attachments:
+            downloaded = await asyncio.gather(
+                *(_read_attachment(kind, att) for kind, att in unique_attachments)
+            )
+            contents.extend(item for item in downloaded if item is not None)
                     
         # 3. Add the formatted context and prompt with clean structure
         guild_obj = guild or (getattr(message, "guild", None) if message else None)

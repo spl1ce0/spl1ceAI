@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 from typing import Optional
 import discord
@@ -78,7 +79,7 @@ class AnalyticsErrorsContainer(ui.Container):
     @classmethod
     async def create(cls, view):
         data = await view.bot.db_manager.get_error_analytics_summary()
-        chart_buf = generate_errors_chart(data.get("hourly_errors", []))
+        chart_buf = await asyncio.to_thread(generate_errors_chart, data.get("hourly_errors", []))
         chart_file = discord.File(chart_buf, filename="errors_chart.png")
         return cls(view.bot, data, file=chart_file)
 

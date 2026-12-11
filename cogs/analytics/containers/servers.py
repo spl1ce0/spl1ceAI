@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 from typing import Optional, List, Tuple
 import discord
@@ -101,7 +102,12 @@ class AnalyticsServersContainer(ui.Container):
         total_members = sum(g.member_count for g in view.bot.guilds if g.member_count)
         growth_data = await view.bot.db_manager.get_server_growth_history(timeframe=timeframe)
 
-        chart_buf = generate_servers_chart(growth_data, timeframe=timeframe, current_count=current_guilds)
+        chart_buf = await asyncio.to_thread(
+            generate_servers_chart,
+            growth_data,
+            timeframe=timeframe,
+            current_count=current_guilds,
+        )
         chart_file = discord.File(chart_buf, filename="servers_growth.png")
         return cls(view.bot, data, current_guilds, total_members, growth_data, timeframe=timeframe, file=chart_file)
 

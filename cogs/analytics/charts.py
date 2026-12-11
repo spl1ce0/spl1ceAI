@@ -2,7 +2,26 @@ import io
 import datetime
 import matplotlib
 matplotlib.use('Agg')
-import matplotlib.pyplot as plt
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+
+
+def _create_dark_figure(figsize: tuple[float, float] = (8.5, 2.6), facecolor: str = '#111214'):
+    """Creates a thread-safe dark-mode Matplotlib Figure + Axes without pyplot global state."""
+    fig = Figure(figsize=figsize, facecolor=facecolor)
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(111)
+    ax.set_facecolor(facecolor)
+    ax.tick_params(colors='#80848e')
+    return fig, ax
+
+
+def _render_figure_to_png(fig: Figure) -> io.BytesIO:
+    """Renders an OO Matplotlib Figure directly to an in-memory PNG BytesIO buffer."""
+    buf = io.BytesIO()
+    fig.savefig(buf, format='png', bbox_inches='tight', dpi=140, facecolor=fig.get_facecolor(), edgecolor='none')
+    buf.seek(0)
+    return buf
 
 
 def calculate_uptime_stats(hourly_snapshots: list) -> tuple[float, int, str]:
@@ -87,9 +106,7 @@ def generate_uptime_chart(hourly_snapshots: list) -> tuple[io.BytesIO, float]:
     hourly_uptime = [min(100.0, (c / PINGS_PER_HOUR) * 100) for c in counts]
     overall_uptime = sum(hourly_uptime) / total_slots if total_slots > 0 else 0.0
 
-    plt.style.use('dark_background')
-    fig, ax = plt.subplots(figsize=(8.5, 2.6), facecolor='#111214')
-    ax.set_facecolor('#111214')
+    fig, ax = _create_dark_figure()
 
     x_slots = list(range(total_slots))
 
@@ -141,10 +158,7 @@ def generate_uptime_chart(hourly_snapshots: list) -> tuple[io.BytesIO, float]:
 
     ax.set_title(status_label, loc='left', color=status_color, fontsize=10.5, fontweight='bold', pad=10)
 
-    buf = io.BytesIO()
-    plt.savefig(buf, format='png', bbox_inches='tight', dpi=140, facecolor=fig.get_facecolor(), edgecolor='none')
-    plt.close(fig)
-    buf.seek(0)
+    buf = _render_figure_to_png(fig)
     return buf, overall_uptime
 
 
@@ -152,9 +166,7 @@ def generate_servers_chart(growth_data: list, timeframe: str = "1d", current_cou
     """
     Generates a sleek Discord blurple (#5865F2) growth chart of server counts over time.
     """
-    plt.style.use('dark_background')
-    fig, ax = plt.subplots(figsize=(8.5, 2.6), facecolor='#111214')
-    ax.set_facecolor('#111214')
+    fig, ax = _create_dark_figure()
 
     y_vals = []
     if growth_data:
@@ -197,11 +209,7 @@ def generate_servers_chart(growth_data: list, timeframe: str = "1d", current_cou
 
     ax.set_title(f"Server Count Growth ({timeframe.upper()}) • Current: {current_count:,}", loc='left', color='#5865f2', fontsize=10, fontweight='bold', pad=10)
 
-    buf = io.BytesIO()
-    plt.savefig(buf, format='png', bbox_inches='tight', dpi=140, facecolor=fig.get_facecolor(), edgecolor='none')
-    plt.close(fig)
-    buf.seek(0)
-    return buf
+    return _render_figure_to_png(fig)
 
 
 def generate_errors_chart(hourly_errors: list) -> io.BytesIO:
@@ -229,9 +237,7 @@ def generate_errors_chart(hourly_errors: list) -> io.BytesIO:
         except Exception:
             pass
 
-    plt.style.use('dark_background')
-    fig, ax = plt.subplots(figsize=(8.5, 2.6), facecolor='#111214')
-    ax.set_facecolor('#111214')
+    fig, ax = _create_dark_figure()
 
     x_slots = list(range(total_slots))
     max_err = max(errors) if errors and max(errors) > 0 else 5
@@ -258,11 +264,7 @@ def generate_errors_chart(hourly_errors: list) -> io.BytesIO:
     title_color = '#23a55a' if total_errs == 0 else '#f23f43'
     ax.set_title(status_label, loc='left', color=title_color, fontsize=10, fontweight='bold', pad=10)
 
-    buf = io.BytesIO()
-    plt.savefig(buf, format='png', bbox_inches='tight', dpi=140, facecolor=fig.get_facecolor(), edgecolor='none')
-    plt.close(fig)
-    buf.seek(0)
-    return buf
+    return _render_figure_to_png(fig)
 
 
 def generate_ai_traffic_chart(hourly_traffic: list) -> io.BytesIO:
@@ -284,9 +286,7 @@ def generate_ai_traffic_chart(hourly_traffic: list) -> io.BytesIO:
     now_hour = datetime.datetime.now(datetime.timezone.utc).hour
     ordered_traffic = [traffic[(now_hour + 1 + i) % 24] for i in range(24)]
 
-    plt.style.use('dark_background')
-    fig, ax = plt.subplots(figsize=(8.5, 2.6), facecolor='#111214')
-    ax.set_facecolor('#111214')
+    fig, ax = _create_dark_figure()
 
     x = list(range(24))
     ax.plot(x, ordered_traffic, color='#ff1744', linewidth=2.5, marker='o', markersize=4, markerfacecolor='#ffffff')
@@ -305,8 +305,4 @@ def generate_ai_traffic_chart(hourly_traffic: list) -> io.BytesIO:
 
     ax.set_title("AI Request Volume (24h)", loc='left', color='#ff1744', fontsize=10, fontweight='bold', pad=10)
 
-    buf = io.BytesIO()
-    plt.savefig(buf, format='png', bbox_inches='tight', dpi=140, facecolor=fig.get_facecolor(), edgecolor='none')
-    plt.close(fig)
-    buf.seek(0)
-    return buf
+    return _render_figure_to_png(fig)
