@@ -127,13 +127,40 @@ class TestAIMultiChannelTriggers(unittest.IsolatedAsyncioTestCase):
         cog.active_summons = {}
         return cog
 
-    def _make_message(self, guild_id: int, channel_id: int, mentioned: bool = True, bot_user=None):
+    def _make_role(self, role_id: int, name: str = "role", bot_id=None, is_default: bool = False):
+        role = MagicMock(spec=discord.Role)
+        role.id = role_id
+        role.name = name
+        role.is_default.return_value = is_default
+        role.tags = SimpleNamespace(bot_id=bot_id) if bot_id is not None else None
+        return role
+
+    def _make_message(
+        self,
+        guild_id: int,
+        channel_id: int,
+        mentioned: bool = True,
+        bot_user=None,
+        role_mentions=None,
+        mention_everyone: bool = False,
+        self_role=None,
+        bot_roles=None,
+    ):
         msg = MagicMock(spec=discord.Message)
         msg.is_system.return_value = False
         msg.type = discord.MessageType.default
-        msg.guild = SimpleNamespace(id=guild_id)
+        if guild_id is None:
+            msg.guild = None
+        else:
+            msg.guild = SimpleNamespace(
+                id=guild_id,
+                self_role=self_role,
+                me=SimpleNamespace(roles=list(bot_roles or [])),
+            )
         msg.channel = SimpleNamespace(id=channel_id)
         msg.mentions = [bot_user] if (mentioned and bot_user) else []
+        msg.role_mentions = list(role_mentions or [])
+        msg.mention_everyone = mention_everyone
         msg.reference = None
         return msg
 
@@ -178,6 +205,116 @@ class TestAIMultiChannelTriggers(unittest.IsolatedAsyncioTestCase):
         should_reply, _, is_cbc = await cog._parse_message_triggers(msg_ch1)
         self.assertFalse(should_reply)
         self.assertFalse(is_cbc)
+
+    async def test_bot_managed_role_ping_triggers_in_cbc_and_summon_channels(self):
+        guild_id = 12345
+        settings = {
+            **DefaultSettings.get_defaults_dict(),
+            "cbc_enabled": 1,
+            "cbc_channels": [101],
+        }
+        cog = self._make_cog({guild_id: settings})
+        bot_role = self._make_role(7001, name="spl1ceAI", bot_id=cog.bot.user.id)
+
+        # Managed bot role ping in active chatbot channel triggers reply
+        msg_cbc = self._make_message(
+            guild_id, 101, mentioned=False, bot_user=cog.bot.user, role_mentions=[bot_role], self_role=bot_role
+        )
+        should_reply, is_summoned, is_cbc = await cog._parse_message_triggers(msg_cbc)
+        self.assertTrue(should_reply)
+        self.assertFalse(is_summoned)
+        self.assertTrue(is_cbc)
+
+        # Managed bot role ping matched via guild.self_role even if role.tags is None
+        self_role_no_tags = self._make_role(7002, name="spl1ceAI", bot_id=None)
+        msg_self_role = self._make_message(
+            guild_id, 101, mentioned=False, bot_user=cog.bot.user, role_mentions=[self_role_no_tags], self_role=self_role_no_tags
+        )
+        should_reply, _, _ = await cog._parse_message_triggers(msg_self_role)
+        self.assertTrue(should_reply)
+
+        # Managed bot role ping in actively summoned (non-CBC) channel triggers reply
+        cog.active_summons[202] = {"expiry": 9999999999, "tokens": 0}
+        msg_summon = self._make_message(
+            guild_id, 202, mentioned=False, bot_user=cog.bot.user, role_mentions=[bot_role], self_role=bot_role
+        )
+        should_reply, is_summoned, is_cbc = await cog._parse_message_triggers(msg_summon)
+        self.assertTrue(should_reply)
+        self.assertTrue(is_summoned)
+        self.assertFalse(is_cbc)
+
+        # Managed bot role ping in unconfigured / non-summoned channel is ignored
+        msg_other = self._make_message(
+            guild_id, 999, mentioned=False, bot_user=cog.bot.user, role_mentions=[bot_role], self_role=bot_role
+        )
+        should_reply, is_summoned, is_cbc = await cog._parse_message_triggers(msg_other)
+        self.assertFalse(should_reply)
+        self.assertFalse(is_summoned)
+        self.assertFalse(is_cbc)
+
+        # Managed bot role ping when CBC is toggled off is ignored
+        settings["cbc_enabled"] = 0
+        should_reply, _, is_cbc = await cog._parse_message_triggers(msg_cbc)
+        self.assertFalse(should_reply)
+        self.assertFalse(is_cbc)
+
+    async def test_non_bot_roles_shared_roles_and_everyone_do_not_trigger(self):
+        guild_id = 12345
+        settings = {
+            **DefaultSettings.get_defaults_dict(),
+            "cbc_enabled": 1,
+            "cbc_channels": [101],
+        }
+        cog = self._make_cog({guild_id: settings})
+        bot_role = self._make_role(7001, name="spl1ceAI", bot_id=cog.bot.user.id)
+        shared_role = self._make_role(7002, name="Bots", bot_id=None)
+        other_bot_role = self._make_role(7003, name="OtherBot", bot_id=9999)
+        everyone_role = self._make_role(guild_id, name="@everyone", bot_id=None, is_default=True)
+
+        # Shared non-managed role assigned to the bot does NOT trigger
+        msg_shared = self._make_message(
+            guild_id,
+            101,
+            mentioned=False,
+            bot_user=cog.bot.user,
+            role_mentions=[shared_role],
+            self_role=bot_role,
+            bot_roles=[bot_role, shared_role],
+        )
+        should_reply, _, _ = await cog._parse_message_triggers(msg_shared)
+        self.assertFalse(should_reply)
+
+        # Another bot's managed role does NOT trigger
+        msg_other_bot = self._make_message(
+            guild_id, 101, mentioned=False, bot_user=cog.bot.user, role_mentions=[other_bot_role], self_role=bot_role
+        )
+        should_reply, _, _ = await cog._parse_message_triggers(msg_other_bot)
+        self.assertFalse(should_reply)
+
+        # @everyone / @here (with empty role_mentions or default role) does NOT trigger
+        msg_everyone = self._make_message(
+            guild_id, 101, mentioned=False, bot_user=cog.bot.user, role_mentions=[], mention_everyone=True, self_role=bot_role
+        )
+        should_reply, _, _ = await cog._parse_message_triggers(msg_everyone)
+        self.assertFalse(should_reply)
+
+        msg_default_role = self._make_message(
+            guild_id,
+            101,
+            mentioned=False,
+            bot_user=cog.bot.user,
+            role_mentions=[everyone_role],
+            mention_everyone=True,
+            self_role=bot_role,
+        )
+        should_reply, _, _ = await cog._parse_message_triggers(msg_default_role)
+        self.assertFalse(should_reply)
+
+        # DM message (guild is None) safely returns False
+        cog.active_summons[303] = {"expiry": 9999999999, "tokens": 0}
+        msg_dm = self._make_message(None, 303, mentioned=False, bot_user=cog.bot.user, role_mentions=[bot_role])
+        should_reply, _, _ = await cog._parse_message_triggers(msg_dm)
+        self.assertFalse(should_reply)
 
     async def test_get_chat_history_supports_threads(self):
         parent = _make_text_channel(100, "general")

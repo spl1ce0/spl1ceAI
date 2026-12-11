@@ -555,6 +555,46 @@ class AI(commands.Cog):
         await ctx.reply(SuccessMessages.summon_success(time_str))
 
 
+    def _is_bot_role_mentioned(self, message: discord.Message) -> bool:
+        """Returns True if the message mentions this bot's own managed role."""
+        guild = getattr(message, "guild", None)
+        bot_user = getattr(self.bot, "user", None)
+        if not guild or not bot_user:
+            return False
+
+        role_mentions = getattr(message, "role_mentions", None) or []
+        if not role_mentions:
+            return False
+
+        bot_id = bot_user.id
+        guild_id = getattr(guild, "id", None)
+        self_role = getattr(guild, "self_role", None)
+        self_role_id = getattr(self_role, "id", None) if self_role is not None else None
+        if not isinstance(self_role_id, int):
+            self_role_id = None
+
+        for role in role_mentions:
+            if role is None:
+                continue
+            is_default = getattr(role, "is_default", None)
+            if callable(is_default) and is_default():
+                continue
+            role_id = getattr(role, "id", None)
+            if isinstance(guild_id, int) and role_id == guild_id:
+                continue
+
+            tags = getattr(role, "tags", None)
+            tag_bot_id = getattr(tags, "bot_id", None) if tags is not None else None
+            if tag_bot_id is not None:
+                if tag_bot_id == bot_id:
+                    return True
+                continue
+
+            if self_role_id is not None and role_id == self_role_id:
+                return True
+
+        return False
+
     async def _parse_message_triggers(self, message: discord.Message) -> tuple:
         # Ignore system messages (pins, boosts, etc.)
         if message.is_system() or message.type not in (discord.MessageType.default, discord.MessageType.reply):
@@ -573,8 +613,11 @@ class AI(commands.Cog):
         if not is_chatbot_channel and not is_summoned:
             return False, is_summoned, is_chatbot_channel
 
-        # 2. Check if the bot was mentioned in the message
-        is_mentioned = self.bot.user in message.mentions
+        # 2. Check if the bot (or its managed role) was mentioned in the message
+        is_mentioned = (
+            self.bot.user in message.mentions
+            or self._is_bot_role_mentioned(message)
+        )
 
         # 3. Check if the message is a reply to the bot
         is_reply_to_bot = False
