@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 from typing import Optional
 import discord
@@ -63,7 +64,7 @@ class AnalyticsUptimeContainer(ui.Container):
     async def create(cls, view):
         stats = await view.bot.db_manager.get_analytics_home_summary()
         snapshots = stats.get("hourly_snapshots", [])
-        chart_buf, _ = generate_uptime_chart(snapshots)
+        chart_buf, _ = await asyncio.to_thread(generate_uptime_chart, snapshots)
         chart_file = discord.File(chart_buf, filename="uptime_graph.png")
         return cls(view.bot, snapshots, file=chart_file)
 

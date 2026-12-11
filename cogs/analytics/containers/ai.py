@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 from typing import Optional
 import discord
@@ -91,7 +92,7 @@ class AnalyticsAIContainer(ui.Container):
     @classmethod
     async def create(cls, view):
         data = await view.bot.db_manager.get_ai_analytics_summary()
-        chart_buf = generate_ai_traffic_chart(data.get("hourly_traffic", []))
+        chart_buf = await asyncio.to_thread(generate_ai_traffic_chart, data.get("hourly_traffic", []))
         chart_file = discord.File(chart_buf, filename="ai_traffic.png")
         return cls(view.bot, data, file=chart_file)
 

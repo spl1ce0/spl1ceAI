@@ -82,7 +82,7 @@ Free history is 5 messages on `/ask` and 15 on chatbot mentions, not a 5–10 wi
 * History length is chosen by the cog (5, 15, or 30). `_get_chat_history` stops once a message is older than 45 minutes (`max_age_minutes=45`) because `channel.history` is newest-first.
 * Authors are resolved to `discord.Member` when the guild cache or `fetch_member` succeeds, so the prompt can use the server display name.
 * Lines look like `[User: DisplayName] (replying to OtherName): text` or `[You (BotName)]: text`. The replied-to body is not copied in again. When `message.content` is empty on a Components V2 message (such as a bot math reply), `_extract_message_text` reads `TextDisplay` contents and `MediaGalleryItem` descriptions so the model retains continuity.
-* `enable_vision` gates image bytes. Text files are still read as UTF-8. Image suffixes include `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.heic`, `.bmp`. Text suffixes include `.txt`, `.py`, `.js`, `.ts`, `.json`, `.csv`, `.md`, `.html`, `.css`, `.yml`, `.yaml`, `.ini`, `.xml`, `.log`, `.sh`, `.bat`, `.sql`, plus `text/*`, JSON, and JavaScript content types.
+* `enable_vision` gates image bytes. Text files are still read as UTF-8. Deduplicated image and text attachments are downloaded concurrently via `asyncio.gather` while preserving order. Image suffixes include `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.heic`, `.bmp`. Text suffixes include `.txt`, `.py`, `.js`, `.ts`, `.json`, `.csv`, `.md`, `.html`, `.css`, `.yml`, `.yaml`, `.ini`, `.xml`, `.log`, `.sh`, `.bat`, `.sql`, plus `text/*`, JSON, and JavaScript content types.
 * `HISTORY_ATTACHMENT_LIMIT = 3` limits how many recent history messages are scanned for attachments when vision is on.
 
 ### 3. `ResponseHandler`

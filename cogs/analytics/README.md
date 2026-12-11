@@ -11,7 +11,7 @@ cogs/analytics/
 ├── __init__.py                  # Extension setup entrypoint
 ├── cog.py                       # Analytics(commands.Cog): CLI dispatcher, telemetry collectors, background tasks
 ├── views.py                     # AnalyticsLayoutView: central layout router, navigation stack, and attachment handler
-├── charts.py                    # Matplotlib (Agg backend) charts: uptime, server growth (1d/1w/1m/1y), 24h AI traffic, 24h error counts
+├── charts.py                    # Thread-safe OO Matplotlib (Figure + FigureCanvasAgg) charts offloaded via asyncio.to_thread: uptime, server growth (1d/1w/1m/1y), 24h AI traffic, 24h error counts
 └── containers/                  # Discord Components V2 UI Containers
     ├── __init__.py              # Container exports
     ├── home.py                  # Minimal analytics home: core pulse (Servers, Users, 24h dynamic sparkline) & navigation rows
