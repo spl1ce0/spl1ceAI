@@ -65,8 +65,8 @@ Free history is 5 messages on `/ask` and 15 on chatbot mentions, not a 5–10 wi
 
 ## 🎯 Message Trigger Mechanics
 
-1. **Chatbot channels (`guild_settings.cbc_enabled` + `guild_chatbot_channels`)**: when enabled, replies only to @mentions of the bot and to replies to the bot in active configured channels (capped at the guild's plan limit via `DefaultSettings.get_active_chatbot_channels`). Other chatter is ignored. System messages and messages with neither text nor attachments are ignored before that check.
-2. **`/summon`**: default duration `10m`. `parse_time` accepts `<number><s|m|h>`. The row is stored in `ai_summon` and in memory. The same mention/reply rule applies until expiry, then the bot posts the session token total from `InfoMessages.summon_ended`.
+1. **Chatbot channels (`guild_settings.cbc_enabled` + `guild_chatbot_channels`)**: when enabled, replies only to direct @mentions of the bot, pings of the bot's own managed role (`_is_bot_role_mentioned`), and replies to the bot in active configured channels (capped at the guild's plan limit via `DefaultSettings.get_active_chatbot_channels`). Unrelated/shared roles, `@everyone`/`@here`, and other chatter are ignored. System messages and messages with neither text nor attachments are ignored before that check.
+2. **`/summon`**: default duration `10m`. `parse_time` accepts `<number><s|m|h>`. The row is stored in `ai_summon` and in memory. The same mention (user or bot's managed role) / reply rule applies until expiry, then the bot posts the session token total from `InfoMessages.summon_ended`.
 3. **Everywhere else**: no `on_message` reply. `/ask` and `/summarize` still run. `/ask` is guild-only and takes a question plus an optional image attachment (the attachment is only sent to the model when vision is enabled).
 
 ---

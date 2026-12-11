@@ -4,7 +4,7 @@ Automated unit tests using Python's built-in `unittest` module.
 
 ## Files
 
-* **`test_chatbot_channels.py`**: Covers multi-channel chatbot plan limits and helpers (`DefaultSettings`), multi-channel `AI._parse_message_triggers` routing, `/settings` `ChatbotChannelsContainer` state transitions (including Discord's 40-component cap at 10 channels), and `dashboard_api.py` multi-channel + backwards-compatible `cbc_channel` handling.
+* **`test_chatbot_channels.py`**: Covers multi-channel chatbot plan limits and helpers (`DefaultSettings`), multi-channel `AI._parse_message_triggers` routing (including bot managed role pings and `@everyone`/shared-role filtering), `/settings` `ChatbotChannelsContainer` state transitions (including Discord's 40-component cap at 10 channels), and `dashboard_api.py` multi-channel + backwards-compatible `cbc_channel` handling.
 * **`test_command_limits.py`**: Walks every cog under `cogs/` and validates all hybrid/app commands, parameters, choices, and serialized payloads against Discord's length and naming limits.
 * **`test_concurrency.py`**: Covers thread-safe parallel OO Matplotlib chart rendering and container `asyncio.to_thread` offloading (`cogs/analytics/`), off-thread Pillow decoding for quote card avatars/emojis (`cogs/utils/quote_card.py`), and concurrent attachment downloads in `ContextManager.prepare_contents` (`cogs/ai/ai.py`).
 * **`test_db.py`**: Runs `DatabaseManager.initialize()`, `initialize_default_guild_settings()`, chatbot channel CRUD/toggle operations, and legacy `cbc` migration against a temporary SQLite database via `asqlite`.
