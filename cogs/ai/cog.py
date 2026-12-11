@@ -557,43 +557,10 @@ class AI(commands.Cog):
 
     def _is_bot_role_mentioned(self, message: discord.Message) -> bool:
         """Returns True if the message mentions this bot's own managed role."""
-        guild = getattr(message, "guild", None)
-        bot_user = getattr(self.bot, "user", None)
-        if not guild or not bot_user:
+        if not message.guild or not self.bot.user:
             return False
-
-        role_mentions = getattr(message, "role_mentions", None) or []
-        if not role_mentions:
-            return False
-
-        bot_id = bot_user.id
-        guild_id = getattr(guild, "id", None)
-        self_role = getattr(guild, "self_role", None)
-        self_role_id = getattr(self_role, "id", None) if self_role is not None else None
-        if not isinstance(self_role_id, int):
-            self_role_id = None
-
-        for role in role_mentions:
-            if role is None:
-                continue
-            is_default = getattr(role, "is_default", None)
-            if callable(is_default) and is_default():
-                continue
-            role_id = getattr(role, "id", None)
-            if isinstance(guild_id, int) and role_id == guild_id:
-                continue
-
-            tags = getattr(role, "tags", None)
-            tag_bot_id = getattr(tags, "bot_id", None) if tags is not None else None
-            if tag_bot_id is not None:
-                if tag_bot_id == bot_id:
-                    return True
-                continue
-
-            if self_role_id is not None and role_id == self_role_id:
-                return True
-
-        return False
+        bot_role = message.guild.self_role
+        return bot_role is not None and bot_role in message.role_mentions
 
     async def _parse_message_triggers(self, message: discord.Message) -> tuple:
         # Ignore system messages (pins, boosts, etc.)

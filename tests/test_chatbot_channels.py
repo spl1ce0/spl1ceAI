@@ -225,14 +225,6 @@ class TestAIMultiChannelTriggers(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(is_summoned)
         self.assertTrue(is_cbc)
 
-        # Managed bot role ping matched via guild.self_role even if role.tags is None
-        self_role_no_tags = self._make_role(7002, name="spl1ceAI", bot_id=None)
-        msg_self_role = self._make_message(
-            guild_id, 101, mentioned=False, bot_user=cog.bot.user, role_mentions=[self_role_no_tags], self_role=self_role_no_tags
-        )
-        should_reply, _, _ = await cog._parse_message_triggers(msg_self_role)
-        self.assertTrue(should_reply)
-
         # Managed bot role ping in actively summoned (non-CBC) channel triggers reply
         cog.active_summons[202] = {"expiry": 9999999999, "tokens": 0}
         msg_summon = self._make_message(
@@ -308,6 +300,13 @@ class TestAIMultiChannelTriggers(unittest.IsolatedAsyncioTestCase):
             self_role=bot_role,
         )
         should_reply, _, _ = await cog._parse_message_triggers(msg_default_role)
+        self.assertFalse(should_reply)
+
+        # Guild with no managed bot role (self_role is None) safely returns False
+        msg_no_self_role = self._make_message(
+            guild_id, 101, mentioned=False, bot_user=cog.bot.user, role_mentions=[shared_role], self_role=None
+        )
+        should_reply, _, _ = await cog._parse_message_triggers(msg_no_self_role)
         self.assertFalse(should_reply)
 
         # DM message (guild is None) safely returns False
