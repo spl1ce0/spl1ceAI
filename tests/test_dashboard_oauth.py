@@ -475,7 +475,12 @@ class TestDashboardOAuthSessions(unittest.IsolatedAsyncioTestCase):
 
     async def test_cors_headers_allow_credentials_only_for_allowed_origins(self):
         with patch.dict(os.environ, {"DASHBOARD_URL": "https://spl1ceai.com"}, clear=False):
-            for allowed in ("https://spl1ceai.com", "https://test.spl1ceai.com", "http://localhost:5173"):
+            for allowed in (
+                "https://spl1ceai.com",
+                "https://www.spl1ceai.com",
+                "https://test.spl1ceai.com",
+                "http://localhost:5173",
+            ):
                 resp = await self.client.options("/api/auth/me", headers={"Origin": allowed})
                 self.assertEqual(resp.status, 204)
                 self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), allowed)
@@ -487,6 +492,64 @@ class TestDashboardOAuthSessions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp_bad.status, 200)
             self.assertIsNone(resp_bad.headers.get("Access-Control-Allow-Origin"))
             self.assertIsNone(resp_bad.headers.get("Access-Control-Allow-Credentials"))
+
+    async def test_callback_prunes_expired_sessions_best_effort(self):
+        # Seed an expired session without a refresh token (eligible for cleanup) and an active one
+        await self._seed_session(
+            session_id="sess-stale",
+            refresh_token=None,
+            expires_at=time.time() - 120,
+        )
+        await self._seed_session(
+            session_id="sess-active",
+            refresh_token="keep-me",
+            expires_at=time.time() + 3600,
+        )
+
+        self.web_client.set_handler(
+            "POST",
+            dashboard_api.DISCORD_TOKEN_URL,
+            lambda url, **kw: _FakeHTTPResponse(
+                200,
+                {"access_token": "tok-1", "refresh_token": "ref-1", "expires_in": 3600},
+            ),
+        )
+        self.web_client.set_handler(
+            "GET",
+            f"{dashboard_api.DISCORD_API_BASE}/users/@me",
+            lambda url, **kw: _FakeHTTPResponse(
+                200,
+                {"id": "12345", "username": "alice", "global_name": "Alice", "avatar": None, "discriminator": "0"},
+            ),
+        )
+
+        with patch.dict(
+            os.environ,
+            {"DISCORD_CLIENT_SECRET": "super-secret", "DASHBOARD_URL": "https://spl1ceai.com"},
+            clear=False,
+        ):
+            resp = await self.client.get(
+                "/api/auth/callback?code=c1&state=s1",
+                headers={"Cookie": f"{dashboard_api.OAUTH_STATE_COOKIE_NAME}=s1"},
+                allow_redirects=False,
+            )
+            self.assertEqual(resp.status, 302)
+            self.assertIsNone(await self.db_manager.get_dashboard_session("sess-stale"))
+            self.assertIsNotNone(await self.db_manager.get_dashboard_session("sess-active"))
+
+            # Cleanup failure must never break login
+            with patch.object(
+                self.db_manager,
+                "delete_expired_dashboard_sessions",
+                side_effect=RuntimeError("db busy"),
+            ):
+                resp2 = await self.client.get(
+                    "/api/auth/callback?code=c2&state=s2",
+                    headers={"Cookie": f"{dashboard_api.OAUTH_STATE_COOKIE_NAME}=s2"},
+                    allow_redirects=False,
+                )
+                self.assertEqual(resp2.status, 302)
+                self.assertEqual(resp2.headers["Location"], "https://spl1ceai.com/dashboard")
 
 
 if __name__ == "__main__":

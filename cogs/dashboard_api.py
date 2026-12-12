@@ -28,6 +28,7 @@ TOKEN_REFRESH_BUFFER_SECONDS = 300  # Refresh access tokens 5 minutes before exp
 
 _DEFAULT_ALLOWED_ORIGINS = frozenset({
     "https://spl1ceai.com",
+    "https://www.spl1ceai.com",
     "https://test.spl1ceai.com",
 })
 
@@ -423,6 +424,11 @@ async def handle_auth_callback(request: web.Request) -> web.Response:
         expires_at=now + expires_in,
         created_at=now,
     )
+
+    try:
+        await bot.db_manager.delete_expired_dashboard_sessions()
+    except Exception as e:
+        logger.debug(f"Best-effort expired dashboard session cleanup failed: {e}")
 
     response = web.Response(status=302, headers={"Location": f"{dashboard_url}/dashboard"})
     _set_auth_cookie(response, SESSION_COOKIE_NAME, session_id, SESSION_COOKIE_MAX_AGE)
