@@ -12,7 +12,6 @@ import logging
 import re
 import subprocess
 import os
-import getpass
 import asyncio
 import time
 import datetime
@@ -46,23 +45,10 @@ def _is_valid_branch_name(name: str) -> bool:
 
 
 def resolve_website_dir() -> str:
-    """Resolves the target website directory.
-
-    Uses WEBSITE_DIR if explicitly set; otherwise defaults to ~/spl1ceAI-website-test
-    when running under the `debian` user or in test mode (ALLOW_BRANCH_UPDATE=1),
-    and preserves ~/spl1ceAI-website for production (`ubuntu`).
-    """
+    """Resolves the target website directory (WEBSITE_DIR override or ~/spl1ceAI-website)."""
     explicit = (os.getenv("WEBSITE_DIR") or "").strip()
     if explicit:
         return os.path.expanduser(explicit)
-
-    try:
-        current_user = os.getenv("USER") or getpass.getuser()
-    except Exception:
-        current_user = ""
-
-    if current_user == "debian" or is_branch_update_allowed():
-        return os.path.expanduser("~/spl1ceAI-website-test")
     return os.path.expanduser("~/spl1ceAI-website")
 
 

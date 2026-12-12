@@ -113,14 +113,14 @@ class TestRuntimeEnvOverrides(unittest.TestCase):
             self.assertEqual(resolve_website_dir(), "/home/ubuntu/spl1ceAI-website")
 
         with patch.dict(os.environ, {"HOME": "/home/debian", "USER": "debian"}, clear=True):
-            self.assertEqual(resolve_website_dir(), "/home/debian/spl1ceAI-website-test")
+            self.assertEqual(resolve_website_dir(), "/home/debian/spl1ceAI-website")
 
         with patch.dict(
             os.environ,
-            {"HOME": "/home/ubuntu", "USER": "ubuntu", "ALLOW_BRANCH_UPDATE": "1"},
+            {"HOME": "/home/debian", "USER": "debian", "ALLOW_BRANCH_UPDATE": "1"},
             clear=True,
         ):
-            self.assertEqual(resolve_website_dir(), "/home/ubuntu/spl1ceAI-website-test")
+            self.assertEqual(resolve_website_dir(), "/home/debian/spl1ceAI-website")
 
         with patch.dict(
             os.environ,
@@ -284,7 +284,7 @@ class TestBillingWebhookDisableAndDevSync(unittest.IsolatedAsyncioTestCase):
         mock_exec.assert_awaited_once()
         self.assertEqual(mock_exec.call_args.args, ("./update_website.sh", "feat/dashboard"))
         env = mock_exec.call_args.kwargs["env"]
-        self.assertEqual(env["WEBSITE_DIR"], "/home/debian/spl1ceAI-website-test")
+        self.assertEqual(env["WEBSITE_DIR"], "/home/debian/spl1ceAI-website")
         self.assertEqual(env["VITE_DISCORD_CLIENT_ID"], "1480340874515714118")
         ctx.message.add_reaction.assert_any_await(Emojis.SUCCESS)
         self.assertIn("branch `feat/dashboard`", status_msg.edit.call_args.kwargs["content"])

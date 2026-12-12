@@ -9,15 +9,7 @@ if ! [[ "$BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ ]] || [[ "$BRANCH" == *
     exit 1
 fi
 
-if [ -z "${WEBSITE_DIR:-}" ]; then
-    CURRENT_USER="${USER:-$(id -un 2>/dev/null || true)}"
-    ALLOW_BRANCH_LOWER="$(printf '%s' "${ALLOW_BRANCH_UPDATE:-}" | tr '[:upper:]' '[:lower:]')"
-    if [ "$CURRENT_USER" = "debian" ] || [ "$ALLOW_BRANCH_LOWER" = "1" ] || [ "$ALLOW_BRANCH_LOWER" = "true" ] || [ "$ALLOW_BRANCH_LOWER" = "yes" ]; then
-        WEBSITE_DIR="$HOME/spl1ceAI-website-test"
-    else
-        WEBSITE_DIR="$HOME/spl1ceAI-website"
-    fi
-fi
+WEBSITE_DIR="${WEBSITE_DIR:-$HOME/spl1ceAI-website}"
 
 if [ ! -d "$WEBSITE_DIR" ]; then
     echo "Cloning website repository into $WEBSITE_DIR..."
