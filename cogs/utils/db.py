@@ -249,6 +249,19 @@ class DatabaseManager:
                 "blacklisted_by INTEGER, "
                 "timestamp TEXT DEFAULT CURRENT_TIMESTAMP)"
             )
+            await cursor.execute(
+                "CREATE TABLE IF NOT EXISTS dashboard_sessions ("
+                "session_id TEXT PRIMARY KEY, "
+                "user_id TEXT NOT NULL, "
+                "username TEXT NOT NULL, "
+                "display_name TEXT, "
+                "avatar TEXT, "
+                "avatar_url TEXT, "
+                "access_token TEXT NOT NULL, "
+                "refresh_token TEXT, "
+                "expires_at REAL NOT NULL, "
+                "created_at REAL NOT NULL)"
+            )
 
             # --- Performance Indexes ---
             await cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_economy_balance ON user_economy (balance DESC)")
@@ -260,6 +273,8 @@ class DatabaseManager:
             await cursor.execute("CREATE INDEX IF NOT EXISTS idx_command_telemetry_user ON command_telemetry (user_id)")
             await cursor.execute("CREATE INDEX IF NOT EXISTS idx_ai_telemetry_user ON ai_telemetry (user_id)")
             await cursor.execute("CREATE INDEX IF NOT EXISTS idx_guild_chatbot_channels_guild ON guild_chatbot_channels (guild_id, position)")
+            await cursor.execute("CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_user ON dashboard_sessions (user_id)")
+            await cursor.execute("CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_expires ON dashboard_sessions (expires_at)")
 
             await self.db.commit()
 
@@ -2053,3 +2068,94 @@ class DatabaseManager:
                 lines.append("")
 
         return "\n".join(lines)
+
+    # --- Dashboard OAuth2 Sessions ---
+
+    async def create_dashboard_session(
+        self,
+        session_id: str,
+        user_id: str,
+        username: str,
+        display_name: Optional[str],
+        avatar: Optional[str],
+        avatar_url: Optional[str],
+        access_token: str,
+        refresh_token: Optional[str],
+        expires_at: float,
+        created_at: Optional[float] = None,
+    ) -> None:
+        """Persists a new dashboard OAuth2 session row."""
+        created_ts = time.time() if created_at is None else float(created_at)
+        async with self.db.cursor() as cursor:
+            await cursor.execute(
+                "INSERT OR REPLACE INTO dashboard_sessions "
+                "(session_id, user_id, username, display_name, avatar, avatar_url, "
+                "access_token, refresh_token, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    str(user_id),
+                    username,
+                    display_name,
+                    avatar,
+                    avatar_url,
+                    access_token,
+                    refresh_token,
+                    float(expires_at),
+                    created_ts,
+                ),
+            )
+            await self.db.commit()
+
+    async def get_dashboard_session(self, session_id: str) -> Optional[dict]:
+        """Retrieves a dashboard OAuth2 session by its opaque session ID."""
+        async with self.db.cursor() as cursor:
+            await cursor.execute(
+                "SELECT session_id, user_id, username, display_name, avatar, avatar_url, "
+                "access_token, refresh_token, expires_at, created_at "
+                "FROM dashboard_sessions WHERE session_id = ?",
+                (session_id,),
+            )
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+    async def update_dashboard_session_tokens(
+        self,
+        session_id: str,
+        access_token: str,
+        refresh_token: Optional[str],
+        expires_at: float,
+    ) -> None:
+        """Updates refreshed OAuth2 tokens and expiration for an existing session."""
+        async with self.db.cursor() as cursor:
+            await cursor.execute(
+                "UPDATE dashboard_sessions "
+                "SET access_token = ?, refresh_token = ?, expires_at = ? "
+                "WHERE session_id = ?",
+                (access_token, refresh_token, float(expires_at), session_id),
+            )
+            await self.db.commit()
+
+    async def delete_dashboard_session(self, session_id: str) -> None:
+        """Deletes a dashboard OAuth2 session by its opaque session ID."""
+        async with self.db.cursor() as cursor:
+            await cursor.execute(
+                "DELETE FROM dashboard_sessions WHERE session_id = ?",
+                (session_id,),
+            )
+            await self.db.commit()
+
+    async def delete_expired_dashboard_sessions(self, cutoff_ts: Optional[float] = None) -> int:
+        """Deletes expired sessions that have no refresh token or are older than cutoff_ts."""
+        now = time.time()
+        cutoff = now - (30 * 24 * 3600) if cutoff_ts is None else float(cutoff_ts)
+        async with self.db.cursor() as cursor:
+            await cursor.execute(
+                "DELETE FROM dashboard_sessions "
+                "WHERE (expires_at < ? AND (refresh_token IS NULL OR refresh_token = '')) "
+                "OR created_at < ?",
+                (now, cutoff),
+            )
+            deleted = cursor.get_cursor().rowcount
+            await self.db.commit()
+            return deleted

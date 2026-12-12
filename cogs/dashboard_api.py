@@ -1,11 +1,256 @@
+import asyncio
 import logging
 import json
+import os
+import secrets
+import time
+from collections.abc import Mapping
+from typing import Optional
+from urllib.parse import urlencode, urlparse
+from weakref import WeakValueDictionary
+
 import discord
 from aiohttp import web
-from typing import Optional
 from cogs.utils.constants import DefaultSettings
 
 logger = logging.getLogger(__name__)
+
+DISCORD_API_BASE = "https://discord.com/api/v10"
+DISCORD_AUTHORIZE_URL = "https://discord.com/api/oauth2/authorize"
+DISCORD_TOKEN_URL = f"{DISCORD_API_BASE}/oauth2/token"
+DISCORD_OAUTH_SCOPE = "identify guilds"
+
+SESSION_COOKIE_NAME = "spl1ce_session"
+OAUTH_STATE_COOKIE_NAME = "spl1ce_oauth_state"
+OAUTH_STATE_MAX_AGE = 600  # 10 minutes
+SESSION_COOKIE_MAX_AGE = 30 * 24 * 60 * 60  # 30 days
+TOKEN_REFRESH_BUFFER_SECONDS = 300  # Refresh access tokens 5 minutes before expiry
+
+_DEFAULT_ALLOWED_ORIGINS = frozenset({
+    "https://spl1ceai.com",
+    "https://test.spl1ceai.com",
+})
+
+_session_refresh_locks: WeakValueDictionary = WeakValueDictionary()
+
+
+def get_dashboard_url() -> str:
+    """Returns the configured dashboard base URL without a trailing slash."""
+    raw = (os.getenv("DASHBOARD_URL") or "").strip().rstrip("/")
+    return raw or "https://spl1ceai.com"
+
+
+def get_discord_client_secret() -> str:
+    """Returns the configured Discord OAuth2 client secret."""
+    return (os.getenv("DISCORD_CLIENT_SECRET") or "").strip()
+
+
+def get_discord_client_id(bot) -> str:
+    """Returns the Discord application/client ID from the running bot user or env fallback."""
+    user = getattr(bot, "user", None)
+    if user is not None and getattr(user, "id", None):
+        return str(user.id)
+    return (os.getenv("DISCORD_CLIENT_ID") or "").strip()
+
+
+def _is_secure_cookie() -> bool:
+    return get_dashboard_url().lower().startswith("https://")
+
+
+def _origin_from_url(url: str) -> Optional[str]:
+    parsed = urlparse(url)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return None
+
+
+def _is_allowed_origin(origin: Optional[str]) -> bool:
+    """Validates whether an Origin header is permitted for credentialed CORS requests."""
+    if not origin:
+        return False
+    parsed = urlparse(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
+
+    normalized = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    if parsed.hostname in ("localhost", "127.0.0.1"):
+        return True
+    if normalized in _DEFAULT_ALLOWED_ORIGINS:
+        return True
+
+    dashboard_origin = _origin_from_url(get_dashboard_url())
+    if dashboard_origin and normalized == dashboard_origin:
+        return True
+
+    extra_raw = os.getenv("CORS_ALLOWED_ORIGINS", "")
+    for item in extra_raw.split(","):
+        extra_origin = _origin_from_url(item.strip())
+        if extra_origin and normalized == extra_origin:
+            return True
+
+    return False
+
+
+def _get_cookie(request: web.Request, name: str) -> Optional[str]:
+    cookies = getattr(request, "cookies", None)
+    if not isinstance(cookies, Mapping):
+        return None
+    value = cookies.get(name)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _set_auth_cookie(response: web.Response, name: str, value: str, max_age: int) -> None:
+    response.set_cookie(
+        name,
+        value,
+        max_age=max_age,
+        path="/",
+        httponly=True,
+        samesite="Lax",
+        secure=_is_secure_cookie(),
+    )
+
+
+def _clear_auth_cookie(response: web.Response, name: str) -> None:
+    response.set_cookie(
+        name,
+        "",
+        max_age=0,
+        path="/",
+        httponly=True,
+        samesite="Lax",
+        secure=_is_secure_cookie(),
+    )
+
+
+def _build_discord_avatar_url(user_data: dict) -> str:
+    """Builds the canonical Discord CDN avatar URL for a /users/@me payload."""
+    user_id = str(user_data.get("id", "0"))
+    avatar = user_data.get("avatar")
+    if avatar:
+        ext = "gif" if str(avatar).startswith("a_") else "png"
+        return f"https://cdn.discordapp.com/avatars/{user_id}/{avatar}.{ext}?size=128"
+
+    discriminator = str(user_data.get("discriminator") or "0")
+    if discriminator and discriminator != "0":
+        try:
+            index = int(discriminator) % 5
+        except ValueError:
+            index = 0
+    else:
+        try:
+            index = (int(user_id) >> 22) % 6
+        except ValueError:
+            index = 0
+    return f"https://cdn.discordapp.com/embed/avatars/{index}.png"
+
+
+def _get_refresh_lock(session_id: str) -> asyncio.Lock:
+    lock = _session_refresh_locks.get(session_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _session_refresh_locks[session_id] = lock
+    return lock
+
+
+async def _refresh_session_tokens(session: dict, bot, *, force: bool = False) -> Optional[dict]:
+    """Refreshes a session's Discord OAuth2 access token using its stored refresh_token."""
+    session_id = session["session_id"]
+    lock = _get_refresh_lock(session_id)
+
+    async with lock:
+        latest = await bot.db_manager.get_dashboard_session(session_id)
+        if not latest:
+            return None
+
+        now = time.time()
+        if not force and now < latest["expires_at"] - TOKEN_REFRESH_BUFFER_SECONDS:
+            return latest
+
+        refresh_token = latest.get("refresh_token")
+        client_id = get_discord_client_id(bot)
+        client_secret = get_discord_client_secret()
+
+        if not refresh_token or not client_id or not client_secret:
+            return latest if (not force and now < latest["expires_at"]) else None
+
+        try:
+            async with bot.web_client.post(
+                DISCORD_TOKEN_URL,
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            ) as resp:
+                if resp.status == 200:
+                    token_data = await resp.json()
+                    new_access_token = token_data.get("access_token")
+                    if not new_access_token:
+                        logger.warning("Discord token refresh response missing access_token.")
+                        return latest if (not force and now < latest["expires_at"]) else None
+
+                    new_refresh_token = token_data.get("refresh_token") or refresh_token
+                    expires_in = float(token_data.get("expires_in", 604800))
+                    new_expires_at = time.time() + expires_in
+
+                    await bot.db_manager.update_dashboard_session_tokens(
+                        session_id=session_id,
+                        access_token=new_access_token,
+                        refresh_token=new_refresh_token,
+                        expires_at=new_expires_at,
+                    )
+                    updated = dict(latest)
+                    updated["access_token"] = new_access_token
+                    updated["refresh_token"] = new_refresh_token
+                    updated["expires_at"] = new_expires_at
+                    return updated
+
+                if resp.status in (400, 401):
+                    logger.info(f"Discord refresh token rejected (status {resp.status}); invalidating session.")
+                    await bot.db_manager.delete_dashboard_session(session_id)
+                    return None
+
+                logger.warning(f"Transient Discord token refresh failure: status {resp.status}")
+                return latest if (not force and now < latest["expires_at"]) else None
+        except Exception as e:
+            logger.error(f"Error refreshing Discord OAuth token: {e}")
+            return latest if (not force and now < latest["expires_at"]) else None
+
+
+async def get_valid_session(request: web.Request, bot) -> Optional[dict]:
+    """Resolves the active dashboard session from the HttpOnly cookie, refreshing tokens if needed."""
+    session_id = _get_cookie(request, SESSION_COOKIE_NAME)
+    if not session_id or not getattr(bot, "db_manager", None):
+        return None
+
+    session = await bot.db_manager.get_dashboard_session(session_id)
+    if not session:
+        return None
+
+    now = time.time()
+    if now >= session["expires_at"] - TOKEN_REFRESH_BUFFER_SECONDS:
+        return await _refresh_session_tokens(session, bot)
+
+    return session
+
+
+async def resolve_request_access_token(request: web.Request, bot) -> str:
+    """Extracts a Discord OAuth2 access token from either the HttpOnly session cookie or Bearer header."""
+    session = await get_valid_session(request, bot)
+    if session and session.get("access_token"):
+        return session["access_token"]
+
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header:
+        return auth_header.replace("Bearer ", "").strip()
+    return ""
 
 
 @web.middleware
@@ -22,9 +267,232 @@ async def cors_middleware(request: web.Request, handler):
             logger.error(f"Unhandled error in dashboard API handler: {e}", exc_info=True)
             response = web.json_response({"error": "Internal server error"}, status=500)
 
-    response.headers["Access-Control-Allow-Origin"] = "*"
+    origin = request.headers.get("Origin")
+    if _is_allowed_origin(origin):
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        existing_vary = response.headers.get("Vary", "")
+        if "Origin" not in [v.strip() for v in existing_vary.split(",") if v.strip()]:
+            response.headers["Vary"] = f"{existing_vary}, Origin".lstrip(", ") if existing_vary else "Origin"
+
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With, Accept"
+    return response
+
+
+async def handle_auth_login(request: web.Request) -> web.Response:
+    """Starts the Discord OAuth2 Authorization Code flow with a CSRF state cookie."""
+    client_secret = get_discord_client_secret()
+    if not client_secret:
+        return web.json_response(
+            {"error": "Discord OAuth is not configured (DISCORD_CLIENT_SECRET is missing)."},
+            status=503,
+        )
+
+    bot = request.app["bot"]
+    client_id = get_discord_client_id(bot)
+    if not client_id:
+        return web.json_response(
+            {"error": "Discord bot client ID is not ready yet."},
+            status=503,
+        )
+
+    dashboard_url = get_dashboard_url()
+    state = secrets.token_urlsafe(32)
+    params = urlencode({
+        "client_id": client_id,
+        "redirect_uri": f"{dashboard_url}/api/auth/callback",
+        "response_type": "code",
+        "scope": DISCORD_OAUTH_SCOPE,
+        "state": state,
+    })
+    authorize_url = f"{DISCORD_AUTHORIZE_URL}?{params}"
+
+    response = web.Response(status=302, headers={"Location": authorize_url})
+    _set_auth_cookie(response, OAUTH_STATE_COOKIE_NAME, state, OAUTH_STATE_MAX_AGE)
+    return response
+
+
+async def handle_auth_callback(request: web.Request) -> web.Response:
+    """Validates CSRF state, exchanges the authorization code, creates a session, and redirects to /dashboard."""
+    client_secret = get_discord_client_secret()
+    if not client_secret:
+        return web.json_response(
+            {"error": "Discord OAuth is not configured (DISCORD_CLIENT_SECRET is missing)."},
+            status=503,
+        )
+
+    bot = request.app["bot"]
+    client_id = get_discord_client_id(bot)
+    if not client_id:
+        return web.json_response(
+            {"error": "Discord bot client ID is not ready yet."},
+            status=503,
+        )
+
+    dashboard_url = get_dashboard_url()
+    oauth_error = (request.query.get("error") or "").strip()
+    if oauth_error:
+        error_query = urlencode({"auth_error": oauth_error})
+        resp = web.Response(status=302, headers={"Location": f"{dashboard_url}/dashboard?{error_query}"})
+        _clear_auth_cookie(resp, OAUTH_STATE_COOKIE_NAME)
+        return resp
+
+    expected_state = _get_cookie(request, OAUTH_STATE_COOKIE_NAME)
+    returned_state = (request.query.get("state") or "").strip()
+    code = (request.query.get("code") or "").strip()
+
+    if not expected_state or not returned_state or not secrets.compare_digest(returned_state, expected_state):
+        resp = web.json_response({"error": "Invalid or missing OAuth state."}, status=400)
+        _clear_auth_cookie(resp, OAUTH_STATE_COOKIE_NAME)
+        return resp
+
+    if not code:
+        resp = web.json_response({"error": "Missing authorization code."}, status=400)
+        _clear_auth_cookie(resp, OAUTH_STATE_COOKIE_NAME)
+        return resp
+
+    redirect_uri = f"{dashboard_url}/api/auth/callback"
+
+    try:
+        async with bot.web_client.post(
+            DISCORD_TOKEN_URL,
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+            },
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        ) as token_resp:
+            if token_resp.status != 200:
+                logger.warning(f"Discord OAuth token exchange failed: status {token_resp.status}")
+                resp = web.json_response({"error": "Failed to exchange authorization code."}, status=401)
+                _clear_auth_cookie(resp, OAUTH_STATE_COOKIE_NAME)
+                return resp
+            token_data = await token_resp.json()
+    except Exception as e:
+        logger.error(f"Error exchanging Discord OAuth code: {e}")
+        resp = web.json_response({"error": "Failed to contact Discord OAuth service."}, status=502)
+        _clear_auth_cookie(resp, OAUTH_STATE_COOKIE_NAME)
+        return resp
+
+    access_token = token_data.get("access_token")
+    refresh_token = token_data.get("refresh_token")
+    expires_in = float(token_data.get("expires_in", 604800))
+    if not access_token:
+        resp = web.json_response({"error": "Discord token response missing access_token."}, status=502)
+        _clear_auth_cookie(resp, OAUTH_STATE_COOKIE_NAME)
+        return resp
+
+    try:
+        async with bot.web_client.get(
+            f"{DISCORD_API_BASE}/users/@me",
+            headers={"Authorization": f"Bearer {access_token}"},
+        ) as user_resp:
+            if user_resp.status != 200:
+                logger.warning(f"Failed to fetch Discord /users/@me: status {user_resp.status}")
+                resp = web.json_response({"error": "Failed to fetch Discord user profile."}, status=502)
+                _clear_auth_cookie(resp, OAUTH_STATE_COOKIE_NAME)
+                return resp
+            user_data = await user_resp.json()
+    except Exception as e:
+        logger.error(f"Error fetching Discord user profile: {e}")
+        resp = web.json_response({"error": "Failed to fetch Discord user profile."}, status=502)
+        _clear_auth_cookie(resp, OAUTH_STATE_COOKIE_NAME)
+        return resp
+
+    user_id = str(user_data.get("id", ""))
+    username = user_data.get("username") or ""
+    display_name = user_data.get("global_name") or username
+    avatar = user_data.get("avatar")
+    avatar_url = _build_discord_avatar_url(user_data)
+
+    now = time.time()
+    session_id = secrets.token_urlsafe(32)
+    await bot.db_manager.create_dashboard_session(
+        session_id=session_id,
+        user_id=user_id,
+        username=username,
+        display_name=display_name,
+        avatar=avatar,
+        avatar_url=avatar_url,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_at=now + expires_in,
+        created_at=now,
+    )
+
+    response = web.Response(status=302, headers={"Location": f"{dashboard_url}/dashboard"})
+    _set_auth_cookie(response, SESSION_COOKIE_NAME, session_id, SESSION_COOKIE_MAX_AGE)
+    _clear_auth_cookie(response, OAUTH_STATE_COOKIE_NAME)
+    return response
+
+
+async def handle_auth_me(request: web.Request) -> web.Response:
+    """Returns the authenticated user's profile from the HttpOnly session cookie."""
+    bot = request.app["bot"]
+    session = await get_valid_session(request, bot)
+    if not session:
+        return web.json_response({"error": "Not authenticated"}, status=401)
+
+    return web.json_response({
+        "user": {
+            "id": session["user_id"],
+            "username": session["username"],
+            "displayName": session["display_name"] or session["username"],
+            "avatar": session["avatar"],
+            "avatarUrl": session["avatar_url"],
+        }
+    })
+
+
+async def handle_auth_guilds(request: web.Request) -> web.Response:
+    """Proxies Discord /users/@me/guilds using the session's server-side access token."""
+    bot = request.app["bot"]
+    session = await get_valid_session(request, bot)
+    if not session:
+        return web.json_response({"error": "Not authenticated"}, status=401)
+
+    async def _fetch_guilds(token: str):
+        async with bot.web_client.get(
+            f"{DISCORD_API_BASE}/users/@me/guilds",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as resp:
+            if resp.status == 200:
+                return 200, await resp.json()
+            return resp.status, None
+
+    try:
+        status, guilds = await _fetch_guilds(session["access_token"])
+        if status == 401 and session.get("refresh_token"):
+            refreshed = await _refresh_session_tokens(session, bot, force=True)
+            if refreshed and refreshed.get("access_token"):
+                status, guilds = await _fetch_guilds(refreshed["access_token"])
+    except Exception as e:
+        logger.error(f"Error fetching Discord user guilds: {e}")
+        return web.json_response({"error": "Failed to fetch Discord guilds"}, status=502)
+
+    if status == 200:
+        return web.json_response(guilds)
+    if status == 401:
+        await bot.db_manager.delete_dashboard_session(session["session_id"])
+        return web.json_response({"error": "Session expired"}, status=401)
+    if status == 429:
+        return web.json_response({"error": "Discord rate limited"}, status=429)
+    return web.json_response({"error": "Failed to fetch Discord guilds"}, status=502)
+
+
+async def handle_auth_logout(request: web.Request) -> web.Response:
+    """Deletes the session from SQLite and clears the session cookie."""
+    bot = request.app["bot"]
+    session_id = _get_cookie(request, SESSION_COOKIE_NAME)
+    if session_id and getattr(bot, "db_manager", None):
+        await bot.db_manager.delete_dashboard_session(session_id)
+
+    response = web.json_response({"ok": True})
+    _clear_auth_cookie(response, SESSION_COOKIE_NAME)
     return response
 
 
@@ -196,9 +664,8 @@ async def handle_get_guild_settings(request: web.Request) -> web.Response:
     except ValueError:
         return web.json_response({"error": "Invalid guild ID"}, status=400)
 
-    auth_header = request.headers.get("Authorization", "")
-    token = auth_header.replace("Bearer ", "").strip()
     bot = request.app["bot"]
+    token = await resolve_request_access_token(request, bot)
 
     is_allowed = await verify_user_guild_admin(token, guild_id, bot)
     if not is_allowed:
@@ -297,9 +764,8 @@ async def handle_get_guild_quota(request: web.Request) -> web.Response:
     except ValueError:
         return web.json_response({"error": "Invalid guild ID"}, status=400)
 
-    auth_header = request.headers.get("Authorization", "")
-    token = auth_header.replace("Bearer ", "").strip()
     bot = request.app["bot"]
+    token = await resolve_request_access_token(request, bot)
 
     is_allowed = await verify_user_guild_admin(token, guild_id, bot)
     if not is_allowed:
@@ -344,9 +810,8 @@ async def handle_save_guild_settings(request: web.Request) -> web.Response:
     except ValueError:
         return web.json_response({"error": "Invalid guild ID"}, status=400)
 
-    auth_header = request.headers.get("Authorization", "")
-    token = auth_header.replace("Bearer ", "").strip()
     bot = request.app["bot"]
+    token = await resolve_request_access_token(request, bot)
 
     is_allowed = await verify_user_guild_admin(token, guild_id, bot)
     if not is_allowed:
@@ -520,6 +985,13 @@ def setup_dashboard_routes(app: web.Application, bot):
     app["bot"] = bot
     app.middlewares.append(cors_middleware)
 
+    # Discord OAuth2 session auth endpoints
+    app.router.add_get("/api/auth/login", handle_auth_login)
+    app.router.add_get("/api/auth/callback", handle_auth_callback)
+    app.router.add_get("/api/auth/me", handle_auth_me)
+    app.router.add_get("/api/auth/guilds", handle_auth_guilds)
+    app.router.add_post("/api/auth/logout", handle_auth_logout)
+
     app.router.add_get("/api/settings/schema", handle_settings_schema)
     app.router.add_get("/api/bot/guilds", handle_get_bot_guilds)
     app.router.add_get("/api/guilds/{guild_id}/settings", handle_get_guild_settings)
@@ -527,6 +999,9 @@ def setup_dashboard_routes(app: web.Application, bot):
     app.router.add_get("/api/guilds/{guild_id}/quota", handle_get_guild_quota)
 
     # Preflight routes
+    app.router.add_route("OPTIONS", "/api/auth/me", lambda r: web.Response(status=204))
+    app.router.add_route("OPTIONS", "/api/auth/guilds", lambda r: web.Response(status=204))
+    app.router.add_route("OPTIONS", "/api/auth/logout", lambda r: web.Response(status=204))
     app.router.add_route("OPTIONS", "/api/settings/schema", lambda r: web.Response(status=204))
     app.router.add_route("OPTIONS", "/api/bot/guilds", lambda r: web.Response(status=204))
     app.router.add_route("OPTIONS", "/api/guilds/{guild_id}/settings", lambda r: web.Response(status=204))
