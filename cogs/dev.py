@@ -34,12 +34,30 @@ def is_branch_update_allowed() -> bool:
     return os.getenv("ALLOW_BRANCH_UPDATE", "").strip().lower() in ("1", "true", "yes")
 
 
+def _is_valid_branch_name(name: str) -> bool:
+    """Validates a git branch name against shell injection and malformed refs."""
+    return bool(
+        _BRANCH_NAME_RE.match(name)
+        and ".." not in name
+        and "//" not in name
+        and not name.endswith(("/", ".lock", "."))
+    )
+
+
+def resolve_website_dir() -> str:
+    """Resolves the target website directory (WEBSITE_DIR override or ~/spl1ceAI-website)."""
+    explicit = (os.getenv("WEBSITE_DIR") or "").strip()
+    if explicit:
+        return os.path.expanduser(explicit)
+    return os.path.expanduser("~/spl1ceAI-website")
+
+
 def parse_update_target(
     raw_target: Optional[str],
     *,
     allow_non_main: bool,
 ) -> tuple[str, str, str]:
-    """Parses `!update bot [target]` into (mode, ref, display_label).
+    """Parses `!update bot [target]` or `!update web [target]` into (mode, ref, display_label).
 
     Supported targets:
     - Omitted / `main` -> ('branch', 'main', 'main')
@@ -60,12 +78,7 @@ def parse_update_target(
         pr_num = str(int(pr_match.group(1)))
         return "pr", pr_num, f"PR #{pr_num}"
 
-    if (
-        _BRANCH_NAME_RE.match(cleaned)
-        and ".." not in cleaned
-        and "//" not in cleaned
-        and not cleaned.endswith(("/", ".lock", "."))
-    ):
+    if _is_valid_branch_name(cleaned):
         return "branch", cleaned, f"branch `{cleaned}`"
 
     raise ValueError(
@@ -222,7 +235,7 @@ class Dev(cmds.Cog):
             ctx,
             "System Update",
             "Please specify a target component to update:",
-            details="• `!update bot` — Pull latest repository changes and restart bot service.\n• `!update web` — Pull website repository and rebuild production bundle."
+            details="• `!update bot [target]` — Pull latest repository changes and restart bot service.\n• `!update web [target]` — Pull website repository and rebuild production bundle."
         )
 
 
@@ -292,16 +305,41 @@ class Dev(cmds.Cog):
 
     @update.command(name='web', aliases=['website', 'site'])
     @cmds.is_owner()
-    async def update_web(self, ctx: Context):
-        """Runs the update_website.sh script to pull and rebuild the website."""
+    async def update_web(self, ctx: Context, target: Optional[str] = None):
+        """Pulls latest main (or a specific PR/branch on test bots) and rebuilds the website."""
+        try:
+            mode, ref, label = parse_update_target(
+                target,
+                allow_non_main=is_branch_update_allowed(),
+            )
+        except ValueError as e:
+            await ctx.message.add_reaction(Emojis.ERROR)
+            await ctx.reply(f"{Emojis.ERROR} {e}", mention_author=False)
+            return
+
         await ctx.message.add_reaction(Emojis.RELOAD)
-        status_msg = await ctx.reply("🔄 **Updating website...** Pulling latest code and rebuilding bundle.", mention_author=False)
+        status_msg = await ctx.reply(
+            f"🔄 **Updating website ({label})...** Pulling code and rebuilding bundle.",
+            mention_author=False,
+        )
 
         try:
+            website_dir = resolve_website_dir()
+            env = {**os.environ, 'WEBSITE_DIR': website_dir}
+            if (
+                not (env.get('VITE_DISCORD_CLIENT_ID') or '').strip()
+                and getattr(self.bot, 'user', None) is not None
+                and getattr(self.bot.user, 'id', None) is not None
+            ):
+                env['VITE_DISCORD_CLIENT_ID'] = str(self.bot.user.id)
+
             proc = await asyncio.create_subprocess_exec(
                 './update_website.sh',
+                mode,
+                ref,
+                env=env,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
             )
             stdout, stderr = await proc.communicate()
 
@@ -312,11 +350,13 @@ class Dev(cmds.Cog):
 
             if proc.returncode == 0:
                 await ctx.message.add_reaction(Emojis.SUCCESS)
-                await status_msg.edit(content="✅ **Website updated successfully!** Live at https://spl1ceai.com")
+                await status_msg.edit(content=f"✅ **Website updated successfully ({label})!** Live at https://spl1ceai.com")
             else:
                 await ctx.message.add_reaction(Emojis.ERROR)
-                err_msg = (stderr or stdout).decode()[-1000:]
-                await status_msg.edit(content=f"❌ **Website update failed:**\n```\n{err_msg}\n```")
+                err_msg = (stderr or stdout).decode(errors='replace').strip()[-1000:]
+                await status_msg.edit(
+                    content=f"❌ **Website update failed ({label}):**\n```\n{err_msg or 'update_website.sh exited with an error.'}\n```"
+                )
         except Exception as e:
             logger.error(f"Failed to start website update process: {e}")
             try:
