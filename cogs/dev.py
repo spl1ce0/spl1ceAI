@@ -12,6 +12,7 @@ import logging
 import re
 import subprocess
 import os
+import getpass
 import asyncio
 import time
 import datetime
@@ -32,6 +33,60 @@ _BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 def is_branch_update_allowed() -> bool:
     """Returns True when ALLOW_BRANCH_UPDATE enables pulling PRs/branches on this bot."""
     return os.getenv("ALLOW_BRANCH_UPDATE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _is_valid_branch_name(name: str) -> bool:
+    """Validates a git branch name against shell injection and malformed refs."""
+    return bool(
+        _BRANCH_NAME_RE.match(name)
+        and ".." not in name
+        and "//" not in name
+        and not name.endswith(("/", ".lock", "."))
+    )
+
+
+def resolve_website_dir() -> str:
+    """Resolves the target website directory.
+
+    Uses WEBSITE_DIR if explicitly set; otherwise defaults to ~/spl1ceAI-website-test
+    when running under the `debian` user or in test mode (ALLOW_BRANCH_UPDATE=1),
+    and preserves ~/spl1ceAI-website for production (`ubuntu`).
+    """
+    explicit = (os.getenv("WEBSITE_DIR") or "").strip()
+    if explicit:
+        return os.path.expanduser(explicit)
+
+    try:
+        current_user = os.getenv("USER") or getpass.getuser()
+    except Exception:
+        current_user = ""
+
+    if current_user == "debian" or is_branch_update_allowed():
+        return os.path.expanduser("~/spl1ceAI-website-test")
+    return os.path.expanduser("~/spl1ceAI-website")
+
+
+def parse_website_branch(
+    raw_branch: Optional[str],
+    *,
+    allow_non_main: bool,
+) -> tuple[str, str]:
+    """Parses `!update web [branch]` into (branch_name, display_label)."""
+    cleaned = (raw_branch or "").strip().strip("<>")
+    if not cleaned or cleaned == "main":
+        return "main", "main"
+
+    if not allow_non_main:
+        raise ValueError(
+            "This bot is locked to `main`. Set `ALLOW_BRANCH_UPDATE=1` in `.env` on test bots to deploy other branches."
+        )
+
+    if _is_valid_branch_name(cleaned):
+        return cleaned, f"branch `{cleaned}`"
+
+    raise ValueError(
+        "Invalid branch name. Pass a valid git branch name (e.g. `feat/new-ui`), or omit to deploy `main`."
+    )
 
 
 def parse_update_target(
@@ -60,12 +115,7 @@ def parse_update_target(
         pr_num = str(int(pr_match.group(1)))
         return "pr", pr_num, f"PR #{pr_num}"
 
-    if (
-        _BRANCH_NAME_RE.match(cleaned)
-        and ".." not in cleaned
-        and "//" not in cleaned
-        and not cleaned.endswith(("/", ".lock", "."))
-    ):
+    if _is_valid_branch_name(cleaned):
         return "branch", cleaned, f"branch `{cleaned}`"
 
     raise ValueError(
@@ -222,7 +272,7 @@ class Dev(cmds.Cog):
             ctx,
             "System Update",
             "Please specify a target component to update:",
-            details="• `!update bot` — Pull latest repository changes and restart bot service.\n• `!update web` — Pull website repository and rebuild production bundle."
+            details="• `!update bot [target]` — Pull latest repository changes and restart bot service.\n• `!update web [branch]` — Pull website repository and rebuild production bundle."
         )
 
 
@@ -292,16 +342,40 @@ class Dev(cmds.Cog):
 
     @update.command(name='web', aliases=['website', 'site'])
     @cmds.is_owner()
-    async def update_web(self, ctx: Context):
-        """Runs the update_website.sh script to pull and rebuild the website."""
+    async def update_web(self, ctx: Context, branch: Optional[str] = None):
+        """Runs update_website.sh to pull and rebuild the website (defaults to main)."""
+        try:
+            branch_name, label = parse_website_branch(
+                branch,
+                allow_non_main=is_branch_update_allowed(),
+            )
+        except ValueError as e:
+            await ctx.message.add_reaction(Emojis.ERROR)
+            await ctx.reply(f"{Emojis.ERROR} {e}", mention_author=False)
+            return
+
         await ctx.message.add_reaction(Emojis.RELOAD)
-        status_msg = await ctx.reply("🔄 **Updating website...** Pulling latest code and rebuilding bundle.", mention_author=False)
+        status_msg = await ctx.reply(
+            f"🔄 **Updating website ({label})...** Pulling code and rebuilding bundle.",
+            mention_author=False,
+        )
 
         try:
+            website_dir = resolve_website_dir()
+            env = {**os.environ, 'WEBSITE_DIR': website_dir}
+            if (
+                not (env.get('VITE_DISCORD_CLIENT_ID') or '').strip()
+                and getattr(self.bot, 'user', None) is not None
+                and getattr(self.bot.user, 'id', None) is not None
+            ):
+                env['VITE_DISCORD_CLIENT_ID'] = str(self.bot.user.id)
+
             proc = await asyncio.create_subprocess_exec(
                 './update_website.sh',
+                branch_name,
+                env=env,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
             )
             stdout, stderr = await proc.communicate()
 
@@ -312,11 +386,13 @@ class Dev(cmds.Cog):
 
             if proc.returncode == 0:
                 await ctx.message.add_reaction(Emojis.SUCCESS)
-                await status_msg.edit(content="✅ **Website updated successfully!** Live at https://spl1ceai.com")
+                await status_msg.edit(content=f"✅ **Website updated successfully ({label})!** Live at https://spl1ceai.com")
             else:
                 await ctx.message.add_reaction(Emojis.ERROR)
-                err_msg = (stderr or stdout).decode()[-1000:]
-                await status_msg.edit(content=f"❌ **Website update failed:**\n```\n{err_msg}\n```")
+                err_msg = (stderr or stdout).decode(errors='replace').strip()[-1000:]
+                await status_msg.edit(
+                    content=f"❌ **Website update failed ({label}):**\n```\n{err_msg or 'update_website.sh exited with an error.'}\n```"
+                )
         except Exception as e:
             logger.error(f"Failed to start website update process: {e}")
             try:

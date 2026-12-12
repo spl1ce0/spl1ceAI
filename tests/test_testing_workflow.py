@@ -1,12 +1,22 @@
 import os
+import stat
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
 import bot as bot_module
 from cogs.billing.cog import Billing, resolve_webhook_port
-from cogs.dev import Dev, is_branch_update_allowed, parse_update_target
+from cogs.dev import (
+    Dev,
+    is_branch_update_allowed,
+    parse_update_target,
+    parse_website_branch,
+    resolve_website_dir,
+)
 from cogs.utils.constants import Emojis
 
 
@@ -81,6 +91,43 @@ class TestRuntimeEnvOverrides(unittest.TestCase):
             self.assertTrue(is_branch_update_allowed())
         with patch.dict(os.environ, {"ALLOW_BRANCH_UPDATE": "false"}, clear=True):
             self.assertFalse(is_branch_update_allowed())
+
+    def test_parse_website_branch_validation_and_gating(self):
+        self.assertEqual(parse_website_branch(None, allow_non_main=False), ("main", "main"))
+        self.assertEqual(parse_website_branch("main", allow_non_main=False), ("main", "main"))
+
+        with self.assertRaises(ValueError):
+            parse_website_branch("feat/new-ui", allow_non_main=False)
+
+        self.assertEqual(
+            parse_website_branch("feat/new-ui", allow_non_main=True),
+            ("feat/new-ui", "branch `feat/new-ui`"),
+        )
+
+        for bad in ("; rm -rf /", "../main", "-flag", "foo..bar", "bad name", "a//b", "x/", "x.lock", "x."):
+            with self.assertRaises(ValueError, msg=f"Expected rejection for {bad!r}"):
+                parse_website_branch(bad, allow_non_main=True)
+
+    def test_resolve_website_dir_precedence_and_defaults(self):
+        with patch.dict(os.environ, {"HOME": "/home/ubuntu", "USER": "ubuntu"}, clear=True):
+            self.assertEqual(resolve_website_dir(), "/home/ubuntu/spl1ceAI-website")
+
+        with patch.dict(os.environ, {"HOME": "/home/debian", "USER": "debian"}, clear=True):
+            self.assertEqual(resolve_website_dir(), "/home/debian/spl1ceAI-website-test")
+
+        with patch.dict(
+            os.environ,
+            {"HOME": "/home/ubuntu", "USER": "ubuntu", "ALLOW_BRANCH_UPDATE": "1"},
+            clear=True,
+        ):
+            self.assertEqual(resolve_website_dir(), "/home/ubuntu/spl1ceAI-website-test")
+
+        with patch.dict(
+            os.environ,
+            {"HOME": "/home/debian", "USER": "debian", "WEBSITE_DIR": "  ~/custom-site  "},
+            clear=True,
+        ):
+            self.assertEqual(resolve_website_dir(), "/home/debian/custom-site")
 
 
 class TestBillingWebhookDisableAndDevSync(unittest.IsolatedAsyncioTestCase):
@@ -188,6 +235,211 @@ class TestBillingWebhookDisableAndDevSync(unittest.IsolatedAsyncioTestCase):
         fake_bot.db_manager.delete_system_state.assert_awaited_once_with("restart_info")
         status_msg.edit.assert_awaited_once()
         self.assertIn("PR #999", status_msg.edit.call_args.kwargs["content"])
+
+    async def test_update_web_rejects_non_main_when_locked(self):
+        fake_bot = MagicMock()
+        fake_bot.user = MagicMock(id=729113113475022859)
+
+        ctx = MagicMock()
+        ctx.message = MagicMock()
+        ctx.message.add_reaction = AsyncMock()
+        ctx.reply = AsyncMock()
+
+        cog = Dev(fake_bot)
+        with patch.dict(os.environ, {"HOME": "/home/ubuntu", "USER": "ubuntu"}, clear=True):
+            await cog.update_web.callback(cog, ctx, branch="feat/preview")
+
+        ctx.message.add_reaction.assert_awaited_once_with(Emojis.ERROR)
+        ctx.reply.assert_awaited_once()
+        self.assertIn("ALLOW_BRANCH_UPDATE=1", ctx.reply.call_args.args[0])
+
+    async def test_update_web_passes_branch_website_dir_and_client_id(self):
+        fake_bot = MagicMock()
+        fake_bot.user = MagicMock(id=1480340874515714118)
+
+        status_msg = MagicMock()
+        status_msg.edit = AsyncMock()
+
+        ctx = MagicMock()
+        ctx.message = MagicMock()
+        ctx.message.add_reaction = AsyncMock()
+        ctx.message.remove_reaction = AsyncMock()
+        ctx.reply = AsyncMock(return_value=status_msg)
+
+        fake_proc = MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = AsyncMock(return_value=(b"ok", b""))
+
+        cog = Dev(fake_bot)
+        with (
+            patch.dict(
+                os.environ,
+                {"HOME": "/home/debian", "USER": "debian", "ALLOW_BRANCH_UPDATE": "1"},
+                clear=True,
+            ),
+            patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)) as mock_exec,
+        ):
+            await cog.update_web.callback(cog, ctx, branch="feat/dashboard")
+
+        mock_exec.assert_awaited_once()
+        self.assertEqual(mock_exec.call_args.args, ("./update_website.sh", "feat/dashboard"))
+        env = mock_exec.call_args.kwargs["env"]
+        self.assertEqual(env["WEBSITE_DIR"], "/home/debian/spl1ceAI-website-test")
+        self.assertEqual(env["VITE_DISCORD_CLIENT_ID"], "1480340874515714118")
+        ctx.message.add_reaction.assert_any_await(Emojis.SUCCESS)
+        self.assertIn("branch `feat/dashboard`", status_msg.edit.call_args.kwargs["content"])
+
+    async def test_update_web_preserves_explicit_vite_client_id(self):
+        fake_bot = MagicMock()
+        fake_bot.user = MagicMock(id=729113113475022859)
+
+        status_msg = MagicMock()
+        status_msg.edit = AsyncMock()
+
+        ctx = MagicMock()
+        ctx.message = MagicMock()
+        ctx.message.add_reaction = AsyncMock()
+        ctx.message.remove_reaction = AsyncMock()
+        ctx.reply = AsyncMock(return_value=status_msg)
+
+        fake_proc = MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = AsyncMock(return_value=(b"ok", b""))
+
+        cog = Dev(fake_bot)
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "HOME": "/home/ubuntu",
+                    "USER": "ubuntu",
+                    "VITE_DISCORD_CLIENT_ID": "999999999999999999",
+                },
+                clear=True,
+            ),
+            patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)) as mock_exec,
+        ):
+            await cog.update_web.callback(cog, ctx, branch=None)
+
+        env = mock_exec.call_args.kwargs["env"]
+        self.assertEqual(env["WEBSITE_DIR"], "/home/ubuntu/spl1ceAI-website")
+        self.assertEqual(env["VITE_DISCORD_CLIENT_ID"], "999999999999999999")
+
+
+class TestUpdateWebsiteScript(unittest.TestCase):
+    def setUp(self):
+        self.repo_root = Path(__file__).resolve().parent.parent
+        self.script_path = self.repo_root / "update_website.sh"
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmpdir.name)
+
+        # Create a bare remote git repo with `main` and `feat/test-branch`
+        self.remote_repo = self.base / "remote.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(self.remote_repo)], check=True, capture_output=True)
+
+        seed = self.base / "seed"
+        subprocess.run(["git", "clone", str(self.remote_repo), str(seed)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True)
+
+        (seed / ".gitignore").write_text("dist/\nnode_modules/\n", encoding="utf-8")
+        (seed / "package.json").write_text('{"name":"site","version":"1.0.0"}\n', encoding="utf-8")
+        (seed / "package-lock.json").write_text('{"lockfileVersion":3,"v":1}\n', encoding="utf-8")
+        (seed / "index.html").write_text("main-v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "-m", "initial"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+        # Create a feature branch with a different package-lock.json
+        subprocess.run(["git", "-C", str(seed), "checkout", "-b", "feat/test-branch"], check=True, capture_output=True)
+        (seed / "package-lock.json").write_text('{"lockfileVersion":3,"v":2}\n', encoding="utf-8")
+        (seed / "index.html").write_text("feat-v2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "-m", "feat branch"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "feat/test-branch"], check=True, capture_output=True)
+
+        # Stub `npm` executable that logs invocations and creates node_modules / dist
+        self.bin_dir = self.base / "bin"
+        self.bin_dir.mkdir()
+        self.npm_log = self.base / "npm.log"
+        npm_stub = self.bin_dir / "npm"
+        npm_stub.write_text(
+            "#!/bin/bash\n"
+            "set -e\n"
+            f'echo "$*|VITE_DISCORD_CLIENT_ID=${{VITE_DISCORD_CLIENT_ID:-}}" >> "{self.npm_log}"\n'
+            'if [ "$1" = "ci" ] || [ "$1" = "install" ]; then\n'
+            '    mkdir -p node_modules\n'
+            'elif [ "$1" = "run" ] && [ "$2" = "build" ]; then\n'
+            '    mkdir -p dist\n'
+            '    cp index.html dist/index.html\n'
+            'fi\n',
+            encoding="utf-8",
+        )
+        npm_stub.chmod(npm_stub.stat().st_mode | stat.S_IXUSR)
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _run_script(self, *args: str, website_dir: Path, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
+            "WEBSITE_DIR": str(website_dir),
+            "WEBSITE_REPO_URL": str(self.remote_repo),
+            "VITE_DISCORD_CLIENT_ID": "1480340874515714118",
+        }
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [str(self.script_path), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_auto_clone_skip_unchanged_npm_ci_and_branch_switch(self):
+        target_dir = self.base / "fresh-site"
+
+        # 1. Fresh clone on main: runs npm ci + npm run build
+        res1 = self._run_script("main", website_dir=target_dir)
+        self.assertEqual(res1.returncode, 0, msg=res1.stderr + res1.stdout)
+        self.assertEqual((target_dir / "dist" / "index.html").read_text(encoding="utf-8"), "main-v1\n")
+        lines1 = self.npm_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines1), 2)
+        self.assertIn("ci --no-audit --no-fund|VITE_DISCORD_CLIENT_ID=1480340874515714118", lines1[0])
+        self.assertIn("run build|VITE_DISCORD_CLIENT_ID=1480340874515714118", lines1[1])
+
+        # 2. Second run on main with unchanged package-lock.json and node_modules present: skips npm ci
+        res2 = self._run_script("main", website_dir=target_dir)
+        self.assertEqual(res2.returncode, 0, msg=res2.stderr + res2.stdout)
+        lines2 = self.npm_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines2), 3)
+        self.assertIn("run build|", lines2[2])
+
+        # 3. Switch to feat/test-branch where package-lock.json changed: runs npm ci + npm run build
+        res3 = self._run_script("feat/test-branch", website_dir=target_dir)
+        self.assertEqual(res3.returncode, 0, msg=res3.stderr + res3.stdout)
+        self.assertEqual((target_dir / "dist" / "index.html").read_text(encoding="utf-8"), "feat-v2\n")
+        lines3 = self.npm_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines3), 5)
+        self.assertIn("ci --no-audit --no-fund|", lines3[3])
+        self.assertIn("run build|", lines3[4])
+
+    def test_handles_existing_non_git_dir_with_dist_safely(self):
+        target_dir = self.base / "rsync-only-site"
+        (target_dir / "dist").mkdir(parents=True)
+        (target_dir / "dist" / "legacy.txt").write_text("old-rsync-file\n", encoding="utf-8")
+
+        res = self._run_script("main", website_dir=target_dir)
+        self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+        self.assertTrue((target_dir / ".git").is_dir())
+        self.assertEqual((target_dir / "dist" / "index.html").read_text(encoding="utf-8"), "main-v1\n")
+
+    def test_rejects_invalid_branch_name(self):
+        target_dir = self.base / "bad-branch-site"
+        res = self._run_script("../evil", website_dir=target_dir)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Invalid branch name", res.stdout + res.stderr)
 
 
 if __name__ == "__main__":
