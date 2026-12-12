@@ -52,35 +52,12 @@ def resolve_website_dir() -> str:
     return os.path.expanduser("~/spl1ceAI-website")
 
 
-def parse_website_branch(
-    raw_branch: Optional[str],
-    *,
-    allow_non_main: bool,
-) -> tuple[str, str]:
-    """Parses `!update web [branch]` into (branch_name, display_label)."""
-    cleaned = (raw_branch or "").strip().strip("<>")
-    if not cleaned or cleaned == "main":
-        return "main", "main"
-
-    if not allow_non_main:
-        raise ValueError(
-            "This bot is locked to `main`. Set `ALLOW_BRANCH_UPDATE=1` in `.env` on test bots to deploy other branches."
-        )
-
-    if _is_valid_branch_name(cleaned):
-        return cleaned, f"branch `{cleaned}`"
-
-    raise ValueError(
-        "Invalid branch name. Pass a valid git branch name (e.g. `feat/new-ui`), or omit to deploy `main`."
-    )
-
-
 def parse_update_target(
     raw_target: Optional[str],
     *,
     allow_non_main: bool,
 ) -> tuple[str, str, str]:
-    """Parses `!update bot [target]` into (mode, ref, display_label).
+    """Parses `!update bot [target]` or `!update web [target]` into (mode, ref, display_label).
 
     Supported targets:
     - Omitted / `main` -> ('branch', 'main', 'main')
@@ -258,7 +235,7 @@ class Dev(cmds.Cog):
             ctx,
             "System Update",
             "Please specify a target component to update:",
-            details="• `!update bot [target]` — Pull latest repository changes and restart bot service.\n• `!update web [branch]` — Pull website repository and rebuild production bundle."
+            details="• `!update bot [target]` — Pull latest repository changes and restart bot service.\n• `!update web [target]` — Pull website repository and rebuild production bundle."
         )
 
 
@@ -328,11 +305,11 @@ class Dev(cmds.Cog):
 
     @update.command(name='web', aliases=['website', 'site'])
     @cmds.is_owner()
-    async def update_web(self, ctx: Context, branch: Optional[str] = None):
-        """Runs update_website.sh to pull and rebuild the website (defaults to main)."""
+    async def update_web(self, ctx: Context, target: Optional[str] = None):
+        """Pulls latest main (or a specific PR/branch on test bots) and rebuilds the website."""
         try:
-            branch_name, label = parse_website_branch(
-                branch,
+            mode, ref, label = parse_update_target(
+                target,
                 allow_non_main=is_branch_update_allowed(),
             )
         except ValueError as e:
@@ -358,7 +335,8 @@ class Dev(cmds.Cog):
 
             proc = await asyncio.create_subprocess_exec(
                 './update_website.sh',
-                branch_name,
+                mode,
+                ref,
                 env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

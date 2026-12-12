@@ -78,7 +78,7 @@ Names below are the ones `os.getenv` actually reads. You can also point `ENV_FIL
 | `DB_PATH` | Optional SQLite database path. Defaults to `bot.db` (e.g., set `bot_test.db` for a test bot). |
 | `WEBHOOK_PORT` or `PORT` | Optional HTTP port for the Polar webhook & dashboard API server. Defaults to `8080`; set to `0` to disable the server in test mode. |
 | `DEV_GUILD_ID` | Optional Discord server ID. When set, global slash commands and context menus are copied and synced to that server immediately on startup. |
-| `ALLOW_BRANCH_UPDATE` | Optional (`1` / `true`). Enables `!update bot <pr_or_branch>` and `!update web <branch>` on test bots (e.g. `!update bot 19`, `!update bot fix/quote-command`, or `!update web feat/new-ui`). Leave unset on production so updates stay locked to `main`. |
+| `ALLOW_BRANCH_UPDATE` | Optional (`1` / `true`). Enables `!update bot <pr_or_branch>` and `!update web <pr_or_branch>` on test bots (e.g. `!update bot 19`, `!update web #12`, or `!update web feat/new-ui`). Leave unset on production so updates stay locked to `main`. |
 | `WEBSITE_DIR` | Optional path to the `spl1ceAI-website` checkout used by `!update web`. Defaults to `~/spl1ceAI-website` (for both `ubuntu` prod and `debian` test users). |
 | `GEMINI_API_KEY` | Google Gemini key for the hosted pipeline. |
 | `GEMINI_PROXY_URL` or `GEMINI_BASE_URL` | Optional Gemini client base URL. `GEMINI_PROXY_URL` is checked first. |
