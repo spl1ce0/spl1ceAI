@@ -9,6 +9,7 @@ This package manages LLM calls, the hosted two-model failover list, weekly token
 * **`cog.py` (`AI`)**: Discord cog. Slash names are `quota`, `ask`, `summarize`, and `summon`. Prefix aliases: `quota` → `usage`, `aiquota`, `budget`; `ask` → `llm`, `ai`; `summarize` → `tldr`, `aint_readin_allat`. Also listens on `on_message`. Checks weekly quotas and writes `ai_telemetry`.
 * **`ai.py`**: Provider clients, prompt assembly (including a server custom prompt when Premium or BYOK applies), the failover loop in `ModelManager.execute`, per-model token/image cost fields from `models.json`, and reply formatting/chunking.
 * **`math_renderer.py`**: Hybrid math formatter (`latex_to_unicode`, `render_latex_to_png`, `render_math_segments`). Converts inline `$...$` / `\(...\)` expressions to Unicode (preserving code spans and currency amounts) and renders display `$$...$$` / `\[...\]` equations locally to dark-mode PNGs via `matplotlib` mathtext (`Agg`) + Pillow, falling back to Unicode on unsupported LaTeX environments.
+* **`context.py`**: Provider-independent input budget constants, conservative token estimation, UTF-8-safe truncation, and recent-history selection.
 * **`models.json`**: Catalog of provider, model id, vision/search/image flags, and prices. Providers present in the file: Google Gemini, OpenAI, Anthropic, xAI, DeepSeek, and Z.ai GLM. The hosted order is the top-level `pipeline` array.
 
 ---
@@ -84,6 +85,14 @@ Free history is 5 messages on `/ask` and 15 on chatbot mentions, not a 5–10 wi
 * Lines look like `[User: DisplayName] (replying to OtherName): text` or `[You (BotName)]: text`. The replied-to body is not copied in again. When `message.content` is empty on a Components V2 message (such as a bot math reply), `_extract_message_text` reads `TextDisplay` contents and `MediaGalleryItem` descriptions so the model retains continuity.
 * `enable_vision` gates image bytes. Text files are still read as UTF-8. Deduplicated image and text attachments are downloaded concurrently via `asyncio.gather` while preserving order. Image suffixes include `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.heic`, `.bmp`. Text suffixes include `.txt`, `.py`, `.js`, `.ts`, `.json`, `.csv`, `.md`, `.html`, `.css`, `.yml`, `.yaml`, `.ini`, `.xml`, `.log`, `.sh`, `.bat`, `.sql`, plus `text/*`, JSON, and JavaScript content types.
 * `HISTORY_ATTACHMENT_LIMIT = 3` limits how many recent history messages are scanned for attachments when vision is on.
+
+### Input context budget
+
+All plans, including BYOK, share `context.py` → `MAX_CONTEXT_TOKENS = 8192` estimated input tokens per provider attempt. `Model.query` reserves the rendered system/custom instructions and 256 tokens for request framing before fitting the contents. This also covers `/summarize`, direct model queries, and each failover attempt; the 2,048-token completion limit remains separate. Oversized system instructions raise `AIConfigurationError` before any provider call.
+
+Text is conservatively charged one token per UTF-8 byte (not characters/4); images reserve 2,048 tokens each. These are local estimates, not provider tokenizer counts or a cap on provider-added search/tool tokens. Text-only models drop image inputs before budgeting. The current question takes priority, followed by the newest history that fits, then attachments in input order. Old history messages are dropped, oversized text is UTF-8-safely shortened with a truncation marker, and images that do not fit are omitted. Inputs are copied rather than mutated for failover.
+
+Before concurrent downloads, attachment metadata limits each request to 8 files and 16 MiB total, with per-file limits of 256 KiB for text and 8 MiB for images. Oversized/excess files are skipped with a context note; decoded text files still share the same aggregate token budget, including slash, trigger, reply, and history attachments.
 
 ### 3. `ResponseHandler`
 * Runs `render_math_segments` on text replies: replies without rendered block equations stay plain Discord messages (with inline math converted to Unicode); replies with rendered block equations are delivered as Discord Components V2 (`ui.LayoutView`) interleaving `ui.TextDisplay` and `ui.MediaGallery` equation PNGs in-place (`_build_v2_pages`), respecting Discord's 4,000-char, 10-attachment, and 40-component limits per message.

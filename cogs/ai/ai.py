@@ -24,6 +24,11 @@ from cogs.utils.exceptions import (
 )
 from cogs.utils.constants import Emojis, DefaultSettings
 from .math_renderer import MathSegment, render_math_segments
+from .context import (
+    MAX_CONTEXT_TOKENS, REQUEST_OVERHEAD_TOKENS, MAX_ATTACHMENTS,
+    MAX_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, MAX_TOTAL_ATTACHMENT_BYTES,
+    estimate_tokens, fit_prompt, limit_contents,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -113,8 +118,14 @@ class Model(ABC):
 
 
     async def query(self, contents: list, timeout: float = 15.0, custom_prompt: typing.Optional[str] = None, image_quota_checker: typing.Optional[typing.Callable] = None, custom_key: typing.Optional[str] = None) -> AIResponse:
-        # 1. Run provider-specific text query
-        response = await self._execute_query(contents, timeout, custom_prompt=custom_prompt, custom_key=custom_key)
+        # Reserve system instructions and request framing on every provider attempt.
+        instruction_tokens = estimate_tokens(self._get_system_instructions(custom_prompt))
+        budget = MAX_CONTEXT_TOKENS - REQUEST_OVERHEAD_TOKENS - instruction_tokens
+        if budget <= 0:
+            raise AIConfigurationError("System instructions exceed the context token limit. Shorten the server custom prompt.")
+        query_contents = contents if self.supports_vision else [item for item in contents if isinstance(item, str)]
+        query_contents = limit_contents(query_contents, budget)
+        response = await self._execute_query(query_contents, timeout, custom_prompt=custom_prompt, custom_key=custom_key)
         response.model_name = self.name
         response.display_name = self.display_name
         response.provider = self.provider
@@ -1083,6 +1094,19 @@ class ContextManager:
             elif cls._is_text_file(att):
                 unique_attachments.append(("text", att))
 
+        selected_attachments = []
+        download_bytes = 0
+        for kind, att in unique_attachments:
+            size = getattr(att, "size", 0)
+            size = size if isinstance(size, int) and size >= 0 else 0
+            file_limit = MAX_ATTACHMENT_BYTES if kind == "image" else MAX_TEXT_ATTACHMENT_BYTES
+            if (len(selected_attachments) >= MAX_ATTACHMENTS or size > file_limit
+                    or download_bytes + size > MAX_TOTAL_ATTACHMENT_BYTES):
+                contents.append(f"[Attachment skipped: {att.filename} exceeds attachment limits]\n")
+                continue
+            selected_attachments.append((kind, att))
+            download_bytes += size
+
         async def _read_attachment(kind: str, att: discord.Attachment):
             if kind == "image":
                 try:
@@ -1104,28 +1128,20 @@ class ContextManager:
                 logger.error(f"Failed to read text attachment {att.filename}: {e}")
                 return None
 
-        if unique_attachments:
+        if selected_attachments:
             downloaded = await asyncio.gather(
-                *(_read_attachment(kind, att) for kind, att in unique_attachments)
+                *(_read_attachment(kind, att) for kind, att in selected_attachments)
             )
             contents.extend(item for item in downloaded if item is not None)
-                    
-        # 3. Add the formatted context and prompt with clean structure
+
         guild_obj = guild or (getattr(message, "guild", None) if message else None)
-        formatted_history = cls.format_history(history, bot_user=bot_user, guild=guild_obj)
-        if formatted_history:
-            full_prompt = (
-                f"<conversation_history>\n"
-                f"{formatted_history}\n"
-                f"</conversation_history>\n\n"
-                f"{prompt}"
-            )
-        else:
-            full_prompt = prompt
-            
+        history_lines = [
+            cls.format_history([entry], bot_user=bot_user, guild=guild_obj)
+            for entry in history
+        ]
+        full_prompt = fit_prompt(prompt, [line for line in history_lines if line], MAX_CONTEXT_TOKENS)
         contents.append(full_prompt)
-        
-        return contents
+        return limit_contents(contents, MAX_CONTEXT_TOKENS)
 
 class ResponseHandler:
     """Manages output formatting, character limit enforcement, and Discord reply delivery."""
