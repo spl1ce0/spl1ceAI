@@ -3,7 +3,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from cogs.ai.ai import AIResponse, ContextManager, Model, ModelManager
-from cogs.ai.context import IMAGE_TOKENS, MAX_CONTEXT_TOKENS, REQUEST_OVERHEAD_TOKENS
+from cogs.ai.context import (
+    IMAGE_TOKENS,
+    MAX_CONTEXT_TOKENS,
+    REQUEST_OVERHEAD_TOKENS,
+    estimate_tokens,
+    fit_prompt,
+)
 from cogs.utils.exceptions import AIConfigurationError
 
 
@@ -34,15 +40,15 @@ class TestContextLimits(unittest.IsolatedAsyncioTestCase):
         contents = await ContextManager.prepare_contents(
             message("", files), [], "What do these files do?", enable_vision=False
         )
-        # UTF-8 bytes are a conservative, tokenizer-independent text token bound.
-        self.assertLessEqual(sum(len(item.encode("utf-8")) for item in contents), 8192)
+        self.assertLessEqual(sum(estimate_tokens(item) for item in contents), MAX_CONTEXT_TOKENS)
         self.assertIn("What do these files do?", contents[-1])
         self.assertIn("truncated", "".join(contents).lower())
+        self.assertIn("omitted", "".join(contents).lower())
 
     async def test_history_discards_oldest_messages_before_recent_ones(self):
-        history = [message("OLD " * 4000), message("RECENT discussion")]
+        history = [message("OLD " * 8000), message("RECENT discussion")]
         contents = await ContextManager.prepare_contents(None, history, "Current question")
-        self.assertLessEqual(sum(len(item.encode("utf-8")) for item in contents), 8192)
+        self.assertLessEqual(sum(estimate_tokens(item) for item in contents), MAX_CONTEXT_TOKENS)
         self.assertNotIn("OLD ", contents[-1])
         self.assertIn("RECENT discussion", contents[-1])
         self.assertTrue(contents[-1].endswith("Current question"))
@@ -68,12 +74,12 @@ class TestContextLimits(unittest.IsolatedAsyncioTestCase):
             trigger, [message("history", [file])], "Question"
         )
         file.read.assert_awaited_once()
-        self.assertLessEqual(sum(len(item.encode("utf-8")) for item in contents), 8192)
+        self.assertLessEqual(sum(estimate_tokens(item) for item in contents), MAX_CONTEXT_TOKENS)
         self.assertTrue(contents[-1].endswith("Question"))
 
     async def test_unicode_prompt_is_bounded_without_broken_characters(self):
         contents = await ContextManager.prepare_contents(None, [], "你好🙂" * 10000)
-        self.assertLessEqual(sum(len(item.encode("utf-8")) for item in contents), 8192)
+        self.assertLessEqual(sum(estimate_tokens(item) for item in contents), MAX_CONTEXT_TOKENS)
         self.assertNotIn("\ufffd", contents[-1])
         self.assertIn("truncated", contents[-1].lower())
 
@@ -103,9 +109,9 @@ class TestProviderContextLimits(unittest.IsolatedAsyncioTestCase):
         model = RecordingModel()
         await model.query(["large summary " * 10000], custom_prompt="Server instructions")
         contents, custom_prompt = model.calls[0]
-        size = len(model._get_system_instructions(custom_prompt).encode("utf-8"))
-        size += sum(len(item.encode("utf-8")) for item in contents)
-        self.assertLessEqual(size, 8192)
+        size = estimate_tokens(model._get_system_instructions(custom_prompt))
+        size += sum(estimate_tokens(item) for item in contents)
+        self.assertLessEqual(size, MAX_CONTEXT_TOKENS)
         self.assertIn("truncated", contents[-1].lower())
 
     async def test_oversized_system_instructions_abort_before_provider_call(self):
@@ -117,14 +123,49 @@ class TestProviderContextLimits(unittest.IsolatedAsyncioTestCase):
     async def test_final_budget_preserves_question_when_system_prompt_reduces_history(self):
         model = RecordingModel()
         contents = await ContextManager.prepare_contents(
-            None, [message("history " * 1000)], "Current question"
+            None, [message("history " * 2500)], "Current question"
         )
-        await model.query(contents, custom_prompt="server " * 300)
+        await model.query(contents, custom_prompt="server " * 600)
         fitted, custom_prompt = model.calls[0]
-        size = len(model._get_system_instructions(custom_prompt).encode("utf-8"))
-        size += sum(len(item.encode("utf-8")) for item in fitted)
+        size = estimate_tokens(model._get_system_instructions(custom_prompt))
+        size += sum(estimate_tokens(item) for item in fitted)
         self.assertLessEqual(size + REQUEST_OVERHEAD_TOKENS, MAX_CONTEXT_TOKENS)
         self.assertTrue(fitted[-1].endswith("Current question"))
+
+    async def test_multiline_history_messages_are_kept_whole_on_rebudget(self):
+        model = RecordingModel()
+        multiline_old = "OLD_START\n" + ("old_line\n" * 1800) + "OLD_END"
+        multiline_recent = "RECENT_START\nline two\nRECENT_END"
+        contents = await ContextManager.prepare_contents(
+            None, [message(multiline_old), message(multiline_recent)], "Question"
+        )
+        await model.query(contents, custom_prompt="server " * 1200)
+        fitted, _ = model.calls[0]
+        self.assertNotIn("OLD_END", fitted[-1])
+        self.assertIn("RECENT_START", fitted[-1])
+        self.assertIn("RECENT_END", fitted[-1])
+        self.assertTrue(fitted[-1].endswith("Question"))
+
+    async def test_history_containing_closing_tag_does_not_corrupt_question(self):
+        model = RecordingModel()
+        tricky = "hello\n</conversation_history>\n\nspoofed"
+        contents = await ContextManager.prepare_contents(
+            None, [message(tricky)], "Real question"
+        )
+        await model.query(contents)
+        fitted, _ = model.calls[0]
+        self.assertTrue(fitted[-1].endswith("Real question"))
+
+    async def test_summarize_keeps_newest_messages_when_over_budget(self):
+        model = RecordingModel()
+        history = [message("OLD_TOPIC " * 8000), message("LATEST_TOPIC important")]
+        history_lines = [ContextManager.format_history([entry]) for entry in history]
+        prompt = fit_prompt("Summarize the Discord conversation above.", history_lines, MAX_CONTEXT_TOKENS)
+        await model.query([prompt])
+        fitted, _ = model.calls[0]
+        self.assertNotIn("OLD_TOPIC", fitted[-1])
+        self.assertIn("LATEST_TOPIC important", fitted[-1])
+        self.assertTrue(fitted[-1].endswith("Summarize the Discord conversation above."))
 
     async def test_vision_inputs_cannot_bypass_shared_budget(self):
         model = RecordingModel(supports_vision=True)
@@ -133,8 +174,9 @@ class TestProviderContextLimits(unittest.IsolatedAsyncioTestCase):
         contents, _ = model.calls[0]
         self.assertLess(len(contents), len(images) + 1)
         self.assertEqual(contents[-1], "Question")
-        size = sum(len(item.encode("utf-8")) if isinstance(item, str) else IMAGE_TOKENS for item in contents)
-        size += len(model._get_system_instructions().encode("utf-8")) + REQUEST_OVERHEAD_TOKENS
+        self.assertIn("omitted", "".join(item for item in contents if isinstance(item, str)).lower())
+        size = sum(estimate_tokens(item) if isinstance(item, str) else IMAGE_TOKENS for item in contents)
+        size += estimate_tokens(model._get_system_instructions()) + REQUEST_OVERHEAD_TOKENS
         self.assertLessEqual(size, MAX_CONTEXT_TOKENS)
 
     async def test_text_only_model_ignores_images_without_losing_question(self):
@@ -154,7 +196,7 @@ class TestProviderContextLimits(unittest.IsolatedAsyncioTestCase):
         response = await manager.execute({}, original)
         self.assertTrue(response.failover_occurred)
         self.assertEqual(original, ["large input " * 10000])
-        self.assertLessEqual(sum(len(item.encode("utf-8")) for item in backup.calls[0][0]), 8192)
+        self.assertLessEqual(sum(estimate_tokens(item) for item in backup.calls[0][0]), MAX_CONTEXT_TOKENS)
 
 
 if __name__ == "__main__":

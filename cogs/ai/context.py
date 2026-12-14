@@ -1,19 +1,25 @@
 """Shared input budgeting, independent of Discord and provider SDKs."""
 
+import re
+
 MAX_CONTEXT_TOKENS = 8192
 REQUEST_OVERHEAD_TOKENS = 256
 IMAGE_TOKENS = 2048
+BYTES_PER_TOKEN = 3
 MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 MAX_TEXT_ATTACHMENT_BYTES = 256 * 1024
 MAX_TOTAL_ATTACHMENT_BYTES = 16 * 1024 * 1024
 MAX_ATTACHMENTS = 8
 TRUNCATION_MARKER = "\n[Context truncated to fit token limit]\n"
+_OMISSION_RESERVE_TOKENS = 16
+_HISTORY_MESSAGE_SPLIT_RE = re.compile(r"\n(?=\[(?:User: |You \())")
 
 
 def estimate_tokens(text: str) -> int:
-    # One token per UTF-8 byte deliberately overestimates ordinary text across
-    # providers, unlike chars/4, which undercounts code, CJK, and emoji.
-    return len(text.encode("utf-8"))
+    # Conservative tokenizer-independent estimate: ~3 UTF-8 bytes per token
+    # (English averages ~4 bytes/token, code ~2.5-3, CJK/emoji 1.5-3).
+    utf8_len = len(text.encode("utf-8"))
+    return (utf8_len + BYTES_PER_TOKEN - 1) // BYTES_PER_TOKEN
 
 
 def truncate_text(text: str, budget: int) -> str:
@@ -22,7 +28,8 @@ def truncate_text(text: str, budget: int) -> str:
     if estimate_tokens(text) <= budget:
         return text
     marker = TRUNCATION_MARKER if budget >= estimate_tokens(TRUNCATION_MARKER) else ""
-    prefix = text.encode("utf-8")[:budget - estimate_tokens(marker)].decode("utf-8", errors="ignore")
+    allowed_bytes = (budget - estimate_tokens(marker)) * BYTES_PER_TOKEN
+    prefix = text.encode("utf-8")[:allowed_bytes].decode("utf-8", errors="ignore")
     return prefix + marker
 
 
@@ -53,25 +60,46 @@ def limit_contents(contents: list, budget: int) -> list:
     prompt = None
     if items and isinstance(items[-1], str):
         prompt = items.pop()
-        # Re-budget prepared history without cutting off the current question.
+        # Re-budget prepared history without cutting off the current question
+        # or splitting multi-line history messages mid-message.
         opening = "<conversation_history>\n"
         separator = "\n</conversation_history>\n\n"
         if prompt.startswith(opening) and separator in prompt:
-            history, question = prompt[len(opening):].split(separator, 1)
-            prompt = fit_prompt(question, history.split("\n"), budget)
+            history, question = prompt[len(opening):].rsplit(separator, 1)
+            history_entries = _HISTORY_MESSAGE_SPLIT_RE.split(history) if history else []
+            prompt = fit_prompt(question, history_entries, budget)
         else:
             prompt = truncate_text(prompt, budget)
         budget -= estimate_tokens(prompt)
     result = []
-    for item in items:
+    omitted = 0
+    for idx, item in enumerate(items):
+        has_more = idx < len(items) - 1
+        reserve = _OMISSION_RESERVE_TOKENS if (has_more or omitted > 0) else 0
         if isinstance(item, str):
-            fitted = truncate_text(item, budget)
-            if fitted:
-                result.append(fitted)
-                budget -= estimate_tokens(fitted)
+            item_tokens = estimate_tokens(item)
+            if item_tokens <= budget - (reserve if omitted > 0 else 0):
+                result.append(item)
+                budget -= item_tokens
+            elif budget > reserve:
+                fitted = truncate_text(item, budget - reserve)
+                if fitted:
+                    result.append(fitted)
+                    budget -= estimate_tokens(fitted)
+                else:
+                    omitted += 1
+            else:
+                omitted += 1
         elif budget >= IMAGE_TOKENS:
             result.append(item)
             budget -= IMAGE_TOKENS
+        else:
+            omitted += 1
+    if omitted > 0:
+        note = f"[{omitted} attachment(s) omitted to fit token limit]\n"
+        if estimate_tokens(note) <= budget:
+            result.append(note)
+            budget -= estimate_tokens(note)
     if prompt is not None:
         result.append(prompt)
     return result
