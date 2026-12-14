@@ -18,6 +18,7 @@ from cogs.utils.exceptions import (
 )
 from cogs.utils.constants import Emojis, ErrorMessages, SuccessMessages, InfoMessages, DefaultSettings
 from .ai import ModelManager, ContextManager, ResponseHandler
+from .context import MAX_CONTEXT_TOKENS, fit_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -398,9 +399,15 @@ class AI(commands.Cog):
             return
 
         message_list.reverse()
-        formatted_context = ContextManager.format_history(message_list, guild=ctx.guild)
-
-        prompt = f"Summarize the following Discord conversation concisely. Use bullet points for key topics. Keep it brief and avoid unnecessary detail:\n\n{formatted_context}"
+        history_lines = [
+            ContextManager.format_history([entry], bot_user=self.bot.user, guild=ctx.guild)
+            for entry in message_list
+        ]
+        prompt = fit_prompt(
+            "Summarize the Discord conversation above concisely. Use bullet points for key topics. Keep it brief and avoid unnecessary detail.",
+            [line for line in history_lines if line],
+            MAX_CONTEXT_TOKENS,
+        )
 
         start_time = time.perf_counter()
         async with ctx.typing():

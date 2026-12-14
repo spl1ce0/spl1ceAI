@@ -162,11 +162,12 @@ def build_ai_safety_card() -> ErrorCardView:
     )
 
 
-def build_ai_config_card() -> ErrorCardView:
+def build_ai_config_card(error: Optional[Exception] = None) -> ErrorCardView:
+    description = str(error) if error and str(error) else "The AI service is misconfigured or the linked API key is invalid."
     return ErrorCardView(
         title="❌ AI Configuration Error",
-        description="The AI service is misconfigured or the linked API key is invalid.",
-        details="-# Server admins can review and update API keys in `/settings`."
+        description=description,
+        details="-# Server admins can review AI settings, custom prompts, and API keys in `/settings`."
     )
 
 
@@ -285,6 +286,8 @@ class ErrorHandler(commands.Cog):
             view = build_ai_busy_card()
         elif isinstance(error, AISafetyBlockedError):
             view = build_ai_safety_card()
+        elif isinstance(error, AIConfigurationError):
+            view = build_ai_config_card(error)
         elif isinstance(error, InsufficientBalanceError):
             view = build_insufficient_balance_card(error.current_balance, error.required_amount)
         elif isinstance(error, DailyAlreadyClaimedError):
@@ -397,7 +400,7 @@ class ErrorHandler(commands.Cog):
         elif isinstance(error, AISafetyBlockedError):
             view = build_ai_safety_card()
         elif isinstance(error, AIConfigurationError):
-            view = build_ai_config_card()
+            view = build_ai_config_card(error)
         elif isinstance(error, InsufficientBalanceError):
             view = build_insufficient_balance_card(error.current_balance, error.required_amount)
         elif isinstance(error, DailyAlreadyClaimedError):
