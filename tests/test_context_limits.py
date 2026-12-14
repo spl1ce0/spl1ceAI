@@ -29,6 +29,31 @@ def message(text, attachments=()):
 
 
 class TestContextLimits(unittest.IsolatedAsyncioTestCase):
+    async def test_old_reply_text_is_included_without_recent_history(self):
+        target = message("An old explanation that is outside the history window")
+        target.id = 10
+        trigger = message("Explain this")
+        trigger.reference = SimpleNamespace(message_id=10, resolved=target)
+        contents = await ContextManager.prepare_contents(trigger, [], "Explain this")
+        self.assertIn(target.content, contents[-1])
+
+    async def test_uncached_reply_is_fetched_and_included_once(self):
+        target = message("Old uncached explanation")
+        target.id = 10
+        trigger = message("Explain this")
+        trigger.reference = SimpleNamespace(message_id=10, resolved=None)
+        trigger.channel = SimpleNamespace(fetch_message=AsyncMock(return_value=target))
+        contents = await ContextManager.prepare_contents(trigger, [target], "Explain this")
+        trigger.channel.fetch_message.assert_awaited_once_with(10)
+        self.assertEqual(contents[-1].count(target.content), 1)
+
+    async def test_unavailable_reply_preserves_current_question(self):
+        trigger = message("Question")
+        trigger.reference = SimpleNamespace(message_id=10, resolved=None)
+        trigger.channel = SimpleNamespace(fetch_message=AsyncMock(side_effect=RuntimeError("Unavailable")))
+        contents = await ContextManager.prepare_contents(trigger, [], "Question")
+        self.assertEqual(contents[-1], "Question")
+
     async def test_attached_files_share_one_budget_and_preserve_question(self):
         files = [attachment(i, "attached text " * 3000) for i in range(3)]
         contents = await ContextManager.prepare_contents(

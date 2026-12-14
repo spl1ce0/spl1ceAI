@@ -1050,6 +1050,7 @@ class ContextManager:
         
         # 1. Gather all attachments to inspect
         attachments_to_read = []
+        ref_msg = None
         
         # Add slash command parameters
         if slash_attachments:
@@ -1068,6 +1069,7 @@ class ContextManager:
                 if ref_msg and ref_msg.attachments:
                     attachments_to_read.extend(ref_msg.attachments)
             except Exception as e:
+                ref_msg = None
                 logger.error(f"Failed to resolve reply reference: {e}")
                 
         # Add attachments from recent history (only if vision enabled)
@@ -1135,9 +1137,19 @@ class ContextManager:
             contents.extend(item for item in downloaded if item is not None)
 
         guild_obj = guild or (getattr(message, "guild", None) if message else None)
+        # The explicit reply target is relevant even outside the recent-history window.
+        # Put it last so history budgeting prioritizes it over ambient conversation.
+        context_history = list(history)
+        if ref_msg is not None:
+            ref_id = getattr(ref_msg, "id", None)
+            context_history = [
+                entry for entry in context_history
+                if entry is not ref_msg and (ref_id is None or getattr(entry, "id", None) != ref_id)
+            ]
+            context_history.append(ref_msg)
         history_lines = [
             cls.format_history([entry], bot_user=bot_user, guild=guild_obj)
-            for entry in history
+            for entry in context_history
         ]
         full_prompt = fit_prompt(prompt, [line for line in history_lines if line], MAX_CONTEXT_TOKENS)
         contents.append(full_prompt)
