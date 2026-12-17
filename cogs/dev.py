@@ -20,6 +20,10 @@ import psutil
 import io
 
 
+async def _is_bot_owner(interaction: discord.Interaction) -> bool:
+    return await interaction.client.is_owner(interaction.user)
+
+
 logger = logging.getLogger(__name__)
 
 _PR_TARGET_RE = re.compile(
@@ -640,9 +644,30 @@ class Dev(cmds.Cog):
     @cmds.is_owner()
     async def idea(self, ctx: Context, *, text: str):
         """[Owner Only] Files a project idea as a GitHub issue on spl1ce0/spl1ceAI."""
+        await self._file_idea(ctx, text)
+
+    @discord.app_commands.command(name="idea", description="File a project idea as a GitHub issue")
+    @discord.app_commands.describe(text="The project idea to file")
+    @discord.app_commands.check(_is_bot_owner)
+    async def idea_slash(self, interaction: discord.Interaction, text: str):
+        """Files a project idea as a GitHub issue."""
+        await self._file_idea(interaction, text)
+
+    @discord.app_commands.command(name="issue", description="File a project idea as a GitHub issue")
+    @discord.app_commands.describe(text="The project idea to file")
+    @discord.app_commands.check(_is_bot_owner)
+    async def issue_slash(self, interaction: discord.Interaction, text: str):
+        """Files a project idea as a GitHub issue."""
+        await self._file_idea(interaction, text)
+
+    async def _file_idea(self, target, text: str):
         cleaned = text.strip()
         if not cleaned:
-            await ctx.reply(f"{Emojis.WARNING} Please provide some text for the idea.")
+            warning = f"{Emojis.WARNING} Please provide some text for the idea."
+            if isinstance(target, discord.Interaction):
+                await target.response.send_message(warning, ephemeral=True)
+            else:
+                await target.reply(warning)
             return
 
         issue = await create_idea_issue(self.bot.web_client, cleaned)
@@ -659,7 +684,10 @@ class Dev(cmds.Cog):
             footer=footer,
             buttons=[open_btn],
         )
-        await ctx.reply(view=view)
+        if isinstance(target, discord.Interaction):
+            await target.response.send_message(view=view, ephemeral=True)
+        else:
+            await target.reply(view=view)
 
 
 class LogFileSelect(discord.ui.Select):

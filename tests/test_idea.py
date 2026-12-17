@@ -260,7 +260,7 @@ class TestIdeaCommand(unittest.IsolatedAsyncioTestCase):
         ctx.reply = AsyncMock()
         return bot, ctx
 
-    async def test_idea_is_prefix_only_and_not_registered_as_slash_command(self):
+    async def test_idea_and_issue_are_registered_as_owner_only_slash_commands(self):
         bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
         await bot.add_cog(Dev(bot))
 
@@ -269,7 +269,70 @@ class TestIdeaCommand(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(prefix_cmd, commands.Command)
         self.assertNotIsInstance(prefix_cmd, commands.HybridCommand)
         self.assertIsNone(getattr(prefix_cmd, "app_command", None))
-        self.assertIsNone(bot.tree.get_command("idea"))
+
+        idea_command = bot.tree.get_command("idea")
+        issue_command = bot.tree.get_command("issue")
+        self.assertIsInstance(idea_command, app_commands.Command)
+        self.assertIsInstance(issue_command, app_commands.Command)
+        self.assertEqual(len(idea_command.checks), 1)
+        self.assertEqual(len(issue_command.checks), 1)
+
+    async def test_slash_owner_checks_use_bot_owner(self):
+        bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+        await bot.add_cog(Dev(bot))
+        interaction = MagicMock()
+        interaction.client = bot
+        interaction.user = MagicMock(id=123456789)
+
+        for command_name in ("idea", "issue"):
+            with self.subTest(command=command_name):
+                command = bot.tree.get_command(command_name)
+                bot.is_owner = AsyncMock(return_value=False)
+                self.assertFalse(await command.checks[0](interaction))
+                bot.is_owner.assert_awaited_once_with(interaction.user)
+
+                bot.is_owner = AsyncMock(return_value=True)
+                self.assertTrue(await command.checks[0](interaction))
+                bot.is_owner.assert_awaited_once_with(interaction.user)
+
+    async def test_slash_commands_file_issues_and_reply_ephemerally(self):
+        issue_url = f"https://github.com/{IDEA_REPO}/issues/100"
+        for command_name in ("idea", "issue"):
+            with self.subTest(command=command_name):
+                session = FakeSession(
+                    get_responses=[FakeResponse(200, {"name": IDEA_LABEL})],
+                    post_responses=[
+                        FakeResponse(
+                            201,
+                            {
+                                "number": 100,
+                                "title": "Add polls feature",
+                                "html_url": issue_url,
+                            },
+                        )
+                    ],
+                )
+                bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+                bot.web_client = session
+                bot.is_owner = AsyncMock(return_value=True)
+                cog = Dev(bot)
+                await bot.add_cog(cog)
+                interaction = MagicMock(spec=discord.Interaction)
+                interaction.response = MagicMock()
+                interaction.response.send_message = AsyncMock()
+
+                with patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test_token"}):
+                    await bot.tree.get_command(command_name).callback(
+                        cog, interaction, text="Add polls feature"
+                    )
+
+                interaction.response.send_message.assert_awaited_once()
+                reply_kwargs = interaction.response.send_message.call_args.kwargs
+                self.assertTrue(reply_kwargs.get("ephemeral"))
+                view = reply_kwargs.get("view")
+                self.assertIsInstance(view, NotificationCardView)
+                self.assertIn(issue_url, _extract_view_text(view))
+                self.assertEqual(len(session.calls), 2)
 
     async def test_non_owner_rejected_by_owner_check_and_silently_ignored(self):
         session = FakeSession()
