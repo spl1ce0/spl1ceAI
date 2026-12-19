@@ -10,7 +10,7 @@ from discord.ext import commands
 
 from cogs.dev import Dev
 from cogs.errors import ErrorCardView, ErrorHandler
-from cogs.help import get_command_permissions
+from cogs.help import HelpView, get_command_permissions
 from cogs.utils.cards import NotificationCardView
 from cogs.utils.exceptions import GitHubAPIError, GitHubConfigError
 from cogs.utils.github import (
@@ -265,11 +265,15 @@ class TestIdeaCommand(unittest.IsolatedAsyncioTestCase):
         await bot.add_cog(Dev(bot))
 
         prefix_cmd = bot.get_command("idea")
+        alias_cmd = bot.get_command("issue")
         self.assertIsNotNone(prefix_cmd)
+        self.assertIs(alias_cmd, prefix_cmd)
+        self.assertIn("issue", prefix_cmd.aliases)
         self.assertIsInstance(prefix_cmd, commands.Command)
         self.assertNotIsInstance(prefix_cmd, commands.HybridCommand)
         self.assertIsNone(getattr(prefix_cmd, "app_command", None))
         self.assertIsNone(bot.tree.get_command("idea"))
+        self.assertIsNone(bot.tree.get_command("issue"))
 
     async def test_non_owner_rejected_by_owner_check_and_silently_ignored(self):
         session = FakeSession()
@@ -339,9 +343,15 @@ class TestIdeaCommand(unittest.IsolatedAsyncioTestCase):
         self.assertIn(issue_url, _extract_view_text(view))
 
     async def test_command_registered_as_owner_only_in_help(self):
-        bot = MagicMock()
+        bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
         cog = Dev(bot)
+        await bot.add_cog(cog)
         self.assertEqual(get_command_permissions(cog.idea), "Owner Only")
+
+        help_view = HelpView(bot, MagicMock(id=123456789))
+        found_cmd, category = help_view.find_command("issue")
+        self.assertIs(found_cmd, cog.idea)
+        self.assertEqual(category, "dev")
 
     async def test_error_handler_renders_prefix_github_config_error(self):
         bot = MagicMock()
