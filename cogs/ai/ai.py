@@ -210,7 +210,9 @@ class GeminiModel(Model):
     async def _execute_query(self, contents: list, timeout: float = 15.0, custom_prompt: typing.Optional[str] = None, custom_key: typing.Optional[str] = None) -> AIResponse:
         if custom_key:
             from google import genai
-            client = genai.Client(api_key=custom_key)
+            gemini_proxy_url = os.getenv("GEMINI_PROXY_URL") or os.getenv("GEMINI_BASE_URL")
+            http_opts = {"base_url": gemini_proxy_url.rstrip("/")} if gemini_proxy_url else None
+            client = genai.Client(api_key=custom_key, http_options=http_opts)
         else:
             client = self.clients.get("gemini")
             
@@ -536,17 +538,45 @@ class AnthropicModel(Model):
             raise AIError(f"Unexpected error in Anthropic provider: {e}") from e
 
 class GrokModel(Model):
+    @staticmethod
+    def _build_openai_user_content(contents: list) -> list:
+        user_contents = []
+        for item in contents:
+            if isinstance(item, str):
+                if item and item.strip():
+                    user_contents.append({"type": "text", "text": item})
+            elif hasattr(item, "inline_data") and item.inline_data:
+                img_base64 = base64.b64encode(item.inline_data.data).decode("utf-8")
+                mime_type = item.inline_data.mime_type
+                user_contents.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime_type};base64,{img_base64}"}
+                })
+            elif isinstance(item, dict) and "data" in item:
+                img_base64 = base64.b64encode(item["data"]).decode("utf-8")
+                mime_type = item.get("mime_type", "image/jpeg")
+                user_contents.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime_type};base64,{img_base64}"}
+                })
+        if not user_contents:
+            user_contents.append({"type": "text", "text": "Analyze this."})
+        return user_contents
+
     async def _execute_query(self, contents: list, timeout: float = 15.0, custom_prompt: typing.Optional[str] = None, custom_key: typing.Optional[str] = None) -> AIResponse:
+        if not self.supports_vision:
+            query_contents = [item for item in contents if isinstance(item, str)]
+        else:
+            query_contents = contents
+
         if custom_key:
             import openai
             client = openai.AsyncOpenAI(api_key=custom_key, base_url="https://api.x.ai/v1")
             # Fallback to OpenAI-compatible interface for custom keys
             messages = [
-                {"role": "system", "content": self._get_system_instructions(custom_prompt)}
+                {"role": "system", "content": self._get_system_instructions(custom_prompt)},
+                {"role": "user", "content": self._build_openai_user_content(query_contents)},
             ]
-            for item in contents:
-                if isinstance(item, str):
-                    messages.append({"role": "user", "content": item})
             try:
                 response = await client.chat.completions.create(
                     model=self.model_id,
@@ -555,20 +585,19 @@ class GrokModel(Model):
                     temperature=0.6
                 )
                 text = response.choices[0].message.content
+                if not text:
+                    raise AISafetyBlockedError("Grok response blocked by safety filters.")
                 prompt_tokens = response.usage.prompt_tokens if response.usage else 0
                 completion_tokens = response.usage.completion_tokens if response.usage else 0
                 return AIResponse(text, prompt_tokens, completion_tokens, model_name=self.display_name, provider=self.provider)
+            except AISafetyBlockedError:
+                raise
             except Exception as e:
                 raise AIError(f"Grok custom key query failed: {e}") from e
 
         client = self.clients.get("grok")
         if not client:
             raise AIConfigurationError("Grok client is not configured/available.")
-
-        if not self.supports_vision:
-            query_contents = [item for item in contents if isinstance(item, str)]
-        else:
-            query_contents = contents
 
         try:
             config_tools = []
@@ -912,13 +941,27 @@ class ModelManager:
 class ContextManager:
     """Formats chat transcripts and extracts file attachments as raw bytes."""
     HISTORY_ATTACHMENT_LIMIT = 3
-    
+    _IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.bmp')
+    VISION_DISABLED_CONTEXT_NOTE = "[Image attachment omitted: vision is disabled on this server's Free plan]\n"
+
     @staticmethod
-    def _is_image(attachment: discord.Attachment) -> bool:
-        if attachment.content_type:
-            return attachment.content_type.startswith("image/")
-        filename = attachment.filename.lower()
-        return filename.endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.bmp'))
+    def _normalize_mime_type(content_type: typing.Optional[str]) -> str:
+        if not content_type:
+            return ""
+        mime = content_type.split(";", 1)[0].strip().lower()
+        if mime == "image/jpg":
+            return "image/jpeg"
+        return mime
+
+    @classmethod
+    def _is_image(cls, attachment: discord.Attachment) -> bool:
+        mime = cls._normalize_mime_type(getattr(attachment, "content_type", None))
+        if mime.startswith("image/"):
+            return True
+        if mime and mime != "application/octet-stream":
+            return False
+        filename = (getattr(attachment, "filename", "") or "").lower()
+        return filename.endswith(cls._IMAGE_EXTENSIONS)
 
     @staticmethod
     def _is_text_file(attachment: discord.Attachment) -> bool:
@@ -934,11 +977,12 @@ class ContextManager:
         )
         return filename.endswith(text_extensions)
 
-    @staticmethod
-    def _get_mime_type(attachment: discord.Attachment) -> str:
-        if attachment.content_type:
-            return attachment.content_type
-        filename = attachment.filename.lower()
+    @classmethod
+    def _get_mime_type(cls, attachment: discord.Attachment) -> str:
+        mime = cls._normalize_mime_type(getattr(attachment, "content_type", None))
+        if mime.startswith("image/"):
+            return mime
+        filename = (getattr(attachment, "filename", "") or "").lower()
         if filename.endswith('.png'): return 'image/png'
         if filename.endswith(('.jpg', '.jpeg')): return 'image/jpeg'
         if filename.endswith('.webp'): return 'image/webp'
@@ -1048,17 +1092,17 @@ class ContextManager:
         contents = []
         processed_ids = set()
         
-        # 1. Gather all attachments to inspect
+        # 1. Gather all attachments to inspect (track direct/replied-to vs history)
         attachments_to_read = []
         ref_msg = None
         
         # Add slash command parameters
         if slash_attachments:
-            attachments_to_read.extend(slash_attachments)
+            attachments_to_read.extend((True, att) for att in slash_attachments)
             
         # Add trigger message attachments
         if message and message.attachments:
-            attachments_to_read.extend(message.attachments)
+            attachments_to_read.extend((True, att) for att in message.attachments)
             
         # Add referenced reply message attachments
         if message and message.reference and message.reference.message_id:
@@ -1067,7 +1111,7 @@ class ContextManager:
                 if not ref_msg or isinstance(ref_msg, discord.DeletedReferencedMessage):
                     ref_msg = await message.channel.fetch_message(message.reference.message_id)
                 if ref_msg and ref_msg.attachments:
-                    attachments_to_read.extend(ref_msg.attachments)
+                    attachments_to_read.extend((True, att) for att in ref_msg.attachments)
             except Exception as e:
                 ref_msg = None
                 logger.error(f"Failed to resolve reply reference: {e}")
@@ -1077,11 +1121,12 @@ class ContextManager:
             recent_history = history[-cls.HISTORY_ATTACHMENT_LIMIT:] if history else []
             for h_msg in recent_history:
                 if h_msg.attachments:
-                    attachments_to_read.extend(h_msg.attachments)
+                    attachments_to_read.extend((False, att) for att in h_msg.attachments)
 
         # 2. Filter and de-duplicate attachments by ID, then download concurrently
         unique_attachments = []
-        for att in attachments_to_read:
+        skipped_vision_image = False
+        for is_direct, att in attachments_to_read:
             att_id = getattr(att, "id", None)
             if att_id:
                 if att_id in processed_ids:
@@ -1091,14 +1136,19 @@ class ContextManager:
             # Case A: Image attachment (only process if vision is enabled)
             if cls._is_image(att):
                 if enable_vision:
-                    unique_attachments.append(("image", att))
+                    unique_attachments.append(("image", is_direct, att))
+                elif is_direct:
+                    skipped_vision_image = True
             # Case B: Text / Code attachment (.py, .txt, .json, etc.)
             elif cls._is_text_file(att):
-                unique_attachments.append(("text", att))
+                unique_attachments.append(("text", is_direct, att))
+
+        if skipped_vision_image:
+            contents.append(cls.VISION_DISABLED_CONTEXT_NOTE)
 
         selected_attachments = []
         download_bytes = 0
-        for kind, att in unique_attachments:
+        for kind, is_direct, att in unique_attachments:
             size = getattr(att, "size", 0)
             size = size if isinstance(size, int) and size >= 0 else 0
             file_limit = MAX_ATTACHMENT_BYTES if kind == "image" else MAX_TEXT_ATTACHMENT_BYTES
@@ -1106,7 +1156,7 @@ class ContextManager:
                     or download_bytes + size > MAX_TOTAL_ATTACHMENT_BYTES):
                 contents.append(f"[Attachment skipped: {att.filename} exceeds attachment limits]\n")
                 continue
-            selected_attachments.append((kind, att))
+            selected_attachments.append((kind, is_direct, att))
             download_bytes += size
 
         async def _read_attachment(kind: str, att: discord.Attachment):
@@ -1130,11 +1180,16 @@ class ContextManager:
                 logger.error(f"Failed to read text attachment {att.filename}: {e}")
                 return None
 
+        priority_image_count = 0
         if selected_attachments:
             downloaded = await asyncio.gather(
-                *(_read_attachment(kind, att) for kind, att in selected_attachments)
+                *(_read_attachment(kind, att) for kind, _, att in selected_attachments)
             )
-            contents.extend(item for item in downloaded if item is not None)
+            for (kind, is_direct, _), item in zip(selected_attachments, downloaded):
+                if item is not None:
+                    contents.append(item)
+                    if kind == "image" and is_direct:
+                        priority_image_count += 1
 
         guild_obj = guild or (getattr(message, "guild", None) if message else None)
         # The explicit reply target is relevant even outside the recent-history window.
@@ -1153,7 +1208,7 @@ class ContextManager:
         ]
         full_prompt = fit_prompt(prompt, [line for line in history_lines if line], MAX_CONTEXT_TOKENS)
         contents.append(full_prompt)
-        return limit_contents(contents, MAX_CONTEXT_TOKENS)
+        return limit_contents(contents, MAX_CONTEXT_TOKENS, priority_image_count=priority_image_count)
 
 class ResponseHandler:
     """Manages output formatting, character limit enforcement, and Discord reply delivery."""

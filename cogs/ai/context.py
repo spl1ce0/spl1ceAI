@@ -4,7 +4,7 @@ import re
 
 MAX_CONTEXT_TOKENS = 8192
 REQUEST_OVERHEAD_TOKENS = 256
-IMAGE_TOKENS = 2048
+IMAGE_TOKENS = 1024
 BYTES_PER_TOKEN = 3
 MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 MAX_TEXT_ATTACHMENT_BYTES = 256 * 1024
@@ -52,12 +52,14 @@ def fit_prompt(prompt: str, history_lines: list[str], budget: int) -> str:
     return opening + "\n".join(reversed(kept)) + closing + prompt
 
 
-def limit_contents(contents: list, budget: int) -> list:
-    """Prioritize the final prompt, then attachments in their original order."""
+def limit_contents(contents: list, budget: int, priority_image_count: int | None = None) -> list:
+    """Prioritize the question, direct images (capped with history), history, then remaining attachments."""
     if budget <= 0:
         return []
     items = list(contents)
     prompt = None
+    question = None
+    history_entries = None
     if items and isinstance(items[-1], str):
         prompt = items.pop()
         # Re-budget prepared history without cutting off the current question
@@ -65,36 +67,76 @@ def limit_contents(contents: list, budget: int) -> list:
         opening = "<conversation_history>\n"
         separator = "\n</conversation_history>\n\n"
         if prompt.startswith(opening) and separator in prompt:
-            history, question = prompt[len(opening):].rsplit(separator, 1)
+            history, raw_question = prompt[len(opening):].rsplit(separator, 1)
             history_entries = _HISTORY_MESSAGE_SPLIT_RE.split(history) if history else []
-            prompt = fit_prompt(question, history_entries, budget)
+            question = truncate_text(raw_question, budget)
+            budget -= estimate_tokens(question)
         else:
             prompt = truncate_text(prompt, budget)
-        budget -= estimate_tokens(prompt)
-    result = []
+            budget -= estimate_tokens(prompt)
+
+    kept: dict[int, object] = {}
     omitted = 0
+
+    # 1. Reserve space for direct/priority images before chat history so busy
+    #    channels cannot drop attached images, while capping image share when
+    #    history is present so images cannot wipe out conversation context.
+    has_history = bool(history_entries)
+    priority_image_cap = (budget // 2) if has_history else budget
+    priority_image_spent = 0
+    priority_images_seen = 0
     for idx, item in enumerate(items):
-        has_more = idx < len(items) - 1
+        if isinstance(item, str):
+            continue
+        if priority_image_count is not None and priority_images_seen >= priority_image_count:
+            break
+        priority_images_seen += 1
+        has_other_unkept = (len(kept) + 1) < len(items)
+        reserve = _OMISSION_RESERVE_TOKENS if has_other_unkept else 0
+        if (
+            priority_image_spent + IMAGE_TOKENS <= priority_image_cap
+            and budget - IMAGE_TOKENS >= reserve
+        ):
+            kept[idx] = item
+            budget -= IMAGE_TOKENS
+            priority_image_spent += IMAGE_TOKENS
+
+    # 2. Fit recent conversation history before text files and overflow attachments.
+    if history_entries is not None:
+        has_remaining_items = len(kept) < len(items)
+        reserve = _OMISSION_RESERVE_TOKENS if has_remaining_items else 0
+        question_tokens = estimate_tokens(question)
+        history_budget = max(0, budget - reserve)
+        prompt = fit_prompt(question, history_entries, question_tokens + history_budget)
+        budget -= max(0, estimate_tokens(prompt) - question_tokens)
+
+    # 3. Fit remaining attachments (text files, history/overflow images) in order.
+    remaining_indices = [idx for idx in range(len(items)) if idx not in kept]
+    for pos, idx in enumerate(remaining_indices):
+        item = items[idx]
+        has_more = pos < len(remaining_indices) - 1
         reserve = _OMISSION_RESERVE_TOKENS if (has_more or omitted > 0) else 0
         if isinstance(item, str):
             item_tokens = estimate_tokens(item)
             if item_tokens <= budget - (reserve if omitted > 0 else 0):
-                result.append(item)
+                kept[idx] = item
                 budget -= item_tokens
             elif budget > reserve:
                 fitted = truncate_text(item, budget - reserve)
                 if fitted:
-                    result.append(fitted)
+                    kept[idx] = fitted
                     budget -= estimate_tokens(fitted)
                 else:
                     omitted += 1
             else:
                 omitted += 1
-        elif budget >= IMAGE_TOKENS:
-            result.append(item)
+        elif budget - IMAGE_TOKENS >= (reserve if (has_more or omitted > 0) else 0):
+            kept[idx] = item
             budget -= IMAGE_TOKENS
         else:
             omitted += 1
+
+    result = [kept[idx] for idx in range(len(items)) if idx in kept]
     if omitted > 0:
         note = f"[{omitted} attachment(s) omitted to fit token limit]\n"
         if estimate_tokens(note) <= budget:
