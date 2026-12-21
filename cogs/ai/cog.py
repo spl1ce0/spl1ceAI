@@ -458,8 +458,7 @@ class AI(commands.Cog):
 
         guild_settings = self.bot.settings_cache.get(ctx.guild.id, {})
         is_paid_or_byok = bool(
-            guild_settings.get("is_premium") or 
-            any(guild_settings.get(k) for k in ["byok_gemini_key", "byok_xai_key", "byok_openai_key", "byok_anthropic_key"])
+            guild_settings.get("is_premium") or DefaultSettings.is_byok_active(guild_settings)
         )
 
         # Context limits: Free = 5 msgs, Paid/BYOK = 30 msgs
@@ -488,6 +487,11 @@ class AI(commands.Cog):
             guild=ctx.guild
         )
 
+        vision_skipped = (not enable_vision) and (
+            any(ContextManager._is_image(a) for a in (slash_attachments or []))
+            or any(ContextManager._is_image(a) for a in (getattr(msg, "attachments", None) or []))
+            or any(item == ContextManager.VISION_DISABLED_CONTEXT_NOTE for item in contents)
+        )
         logger.info(f"ask command trigger: contents contains {len(contents)} items (vision={enable_vision}, history={len(message_list)})")
 
         async def _check_img_quota():
@@ -532,6 +536,9 @@ class AI(commands.Cog):
             )
         except Exception as log_err:
             logger.error(f"Failed to log AI transaction telemetry: {log_err}")
+
+        if vision_skipped and response.text and "[IGNORE]" not in response.text:
+            response.text = f"{response.text}\n-# 👁️ **Vision is disabled on the Free plan** — upgrade to Premium or enable BYOK to let the AI see images."
 
         await self.response_orchestrator.orchestrate_reply(ctx, response)
 
@@ -658,8 +665,7 @@ class AI(commands.Cog):
             try:
                 guild_settings = self.bot.settings_cache.get(guild_id, {})
                 is_paid_or_byok = bool(
-                    guild_settings.get("is_premium") or 
-                    any(guild_settings.get(k) for k in ["byok_gemini_key", "byok_xai_key", "byok_openai_key", "byok_anthropic_key"])
+                    guild_settings.get("is_premium") or DefaultSettings.is_byok_active(guild_settings)
                 )
 
                 # Context limits: Free = 15 msgs, Paid/BYOK = 30 msgs
@@ -686,6 +692,10 @@ class AI(commands.Cog):
                     guild=message.guild
                 )
 
+                vision_skipped = (not enable_vision) and (
+                    any(ContextManager._is_image(a) for a in (getattr(message, "attachments", None) or []))
+                    or any(item == ContextManager.VISION_DISABLED_CONTEXT_NOTE for item in contents)
+                )
                 logger.info(f"on_message trigger: contents contains {len(contents)} items (vision={enable_vision}, history={len(message_list)})")
 
                 async def _check_img_quota():
@@ -735,6 +745,9 @@ class AI(commands.Cog):
                     self.warning_counters[channel_id]['busy'] = 0
                     self.warning_counters[channel_id]['chat_messages_since_busy_warning'] = 999
                 
+                if vision_skipped and response.text and "[IGNORE]" not in response.text:
+                    response.text = f"{response.text}\n-# 👁️ **Vision is disabled on the Free plan** — upgrade to Premium or enable BYOK to let the AI see images."
+
                 await self.response_orchestrator.orchestrate_reply(message, response)
                 
             except (AIRateLimitError, AIServiceUnavailableError):
