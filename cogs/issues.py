@@ -1,0 +1,1116 @@
+from dataclasses import dataclass, field
+import io
+import json
+import logging
+import os
+import re
+import time
+from typing import Optional
+
+import uuid
+
+import discord
+from discord import ui
+from discord.ext import commands
+from discord.ext.commands import Context
+
+from cogs.utils.cards import (
+    NotificationCardView,
+    NotificationType,
+    build_confirmation_card,
+    build_info_card,
+    build_warning_card,
+)
+from cogs.utils.constants import Emojis
+from cogs.utils.exceptions import AIError, GitHubError
+from cogs.utils.github import (
+    IDEA_LABEL,
+    IDEA_REPO,
+    MAX_ASSET_BYTES,
+    AssetUploadResult,
+    GitHubIssue,
+    build_idea_body,
+    build_idea_title,
+    create_github_issue,
+    create_idea_issue,
+    upload_issue_assets,
+)
+from cogs.utils.issue_drafter import (
+    MAX_ISSUE_IMAGES,
+    IssueDraft,
+    IssueDrafter,
+    IssueImage,
+    build_raw_draft,
+    deserialize_issue_images,
+    render_github_issue_markdown,
+    serialize_issue_images,
+)
+
+logger = logging.getLogger(__name__)
+
+DRAFT_TIMEOUT_SECONDS = 600.0  # 10 minutes
+COMMUNITY_COOLDOWN_SECONDS = 300.0  # 5 minutes between drafts for non-owners
+MAX_COMMUNITY_REFINEMENTS = 3
+_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+_PREVIEW_TEXT_CAP = 2400
+
+
+def _truncate(text: str, limit: int) -> str:
+    cleaned = (text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _is_image_attachment(attachment: discord.Attachment) -> bool:
+    ctype = (getattr(attachment, "content_type", None) or "").split(";", 1)[0].strip().lower()
+    if ctype.startswith("image/"):
+        return True
+    name = (getattr(attachment, "filename", None) or "").lower()
+    return name.endswith(_IMAGE_EXTENSIONS)
+
+
+def _guess_mime_type(attachment: discord.Attachment) -> str:
+    ctype = (getattr(attachment, "content_type", None) or "").split(";", 1)[0].strip().lower()
+    if ctype == "image/jpg":
+        return "image/jpeg"
+    if ctype.startswith("image/"):
+        return ctype
+    ext = os.path.splitext((getattr(attachment, "filename", "") or "").lower())[1]
+    return {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }.get(ext, "image/png")
+
+
+async def _collect_message_images(
+    message: Optional[discord.Message],
+    *,
+    remaining_slots: int,
+) -> list[IssueImage]:
+    """Downloads image attachments from a Discord message within size and count caps."""
+    if not message or remaining_slots <= 0:
+        return []
+
+    collected: list[IssueImage] = []
+    for att in getattr(message, "attachments", []) or []:
+        if len(collected) >= remaining_slots:
+            break
+        if not _is_image_attachment(att):
+            continue
+        size = getattr(att, "size", 0) or 0
+        if size > MAX_ASSET_BYTES:
+            logger.info("Skipping oversized issue attachment %s (%s bytes).", getattr(att, "filename", ""), size)
+            continue
+        try:
+            data = await att.read()
+        except Exception as exc:
+            logger.warning("Failed to download attachment %s: %s", getattr(att, "filename", ""), exc)
+            continue
+        if not data or len(data) > MAX_ASSET_BYTES:
+            continue
+        filename = getattr(att, "filename", None) or f"screenshot-{len(collected) + 1}.png"
+        collected.append(
+            IssueImage(
+                filename=filename,
+                mime_type=_guess_mime_type(att),
+                data=data,
+                source="attachment",
+                caption=f"Screenshot: {filename}",
+            )
+        )
+    return collected
+
+
+def _build_discord_files(images: list[IssueImage]) -> list[discord.File]:
+    """Creates fresh discord.File instances with unique filenames for Components V2 MediaGallery."""
+    files: list[discord.File] = []
+    seen_names: set[str] = set()
+    for idx, img in enumerate(images[:MAX_ISSUE_IMAGES], start=1):
+        if not img.data:
+            continue
+        base = os.path.basename(img.filename or f"image_{idx}.png")
+        stem, ext = os.path.splitext(base)
+        ext = ext or ".png"
+        safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", stem).strip("_") or f"image_{idx}"
+        candidate = f"{safe_stem}{ext}"
+        counter = 2
+        while candidate in seen_names:
+            candidate = f"{safe_stem}_{counter}{ext}"
+            counter += 1
+        seen_names.add(candidate)
+        files.append(discord.File(io.BytesIO(img.data), filename=candidate))
+    return files
+
+
+async def _resolve_owner_user(bot: commands.Bot) -> Optional[discord.User]:
+    """Resolves the bot owner User so community issue drafts can be DMed for approval."""
+    owner_id = getattr(bot, "owner_id", None)
+    if not owner_id:
+        owner_ids = getattr(bot, "owner_ids", None)
+        if owner_ids:
+            owner_id = next(iter(owner_ids), None)
+
+    if owner_id:
+        user = bot.get_user(owner_id)
+        if user is not None:
+            return user
+        try:
+            return await bot.fetch_user(owner_id)
+        except Exception as exc:
+            logger.warning("Could not fetch bot owner user %s: %s", owner_id, exc)
+
+    app_info_fn = getattr(bot, "application_info", None)
+    if callable(app_info_fn):
+        try:
+            app_info = await app_info_fn()
+            if getattr(app_info, "team", None) and getattr(app_info.team, "owner", None):
+                return app_info.team.owner
+            if getattr(app_info, "owner", None):
+                return app_info.owner
+        except Exception as exc:
+            logger.warning("Could not resolve bot owner from application_info: %s", exc)
+    return None
+
+
+def _build_filed_footer(issue: GitHubIssue, asset_result: Optional[AssetUploadResult] = None) -> str:
+    if issue.labels:
+        label_str = ", ".join(issue.labels)
+        footer = f"Repository: {IDEA_REPO} • Labels: {label_str}"
+    elif issue.labeled:
+        footer = f"Repository: {IDEA_REPO} • Label: {IDEA_LABEL}"
+    else:
+        footer = f"Repository: {IDEA_REPO} • Created without labels"
+
+    if asset_result:
+        if asset_result.uploaded:
+            count = len(asset_result.uploaded)
+            footer += f" • {count} image{'s' if count != 1 else ''} uploaded"
+        if asset_result.missing_contents_permission:
+            footer += " • Add Contents (Read & write) to GITHUB_TOKEN to host images"
+        elif asset_result.failed_count:
+            footer += f" • {asset_result.failed_count} image upload(s) failed"
+    return footer
+
+
+def _format_draft_preview(draft: IssueDraft) -> str:
+    """Formats an IssueDraft concisely for Discord Components V2 preview."""
+    lines = [f"**{draft.title}**"]
+    if draft.summary:
+        lines.append(draft.summary.strip())
+
+    if draft.details:
+        lines.append(f"\n**Details**\n{_truncate(draft.details, 650)}")
+
+    if draft.acceptance_criteria:
+        criteria = "\n".join(f"• {item}" for item in draft.acceptance_criteria[:6])
+        lines.append(f"\n**Acceptance Criteria**\n{criteria}")
+
+    if draft.likely_areas:
+        areas = ", ".join(f"`{a}`" for a in draft.likely_areas[:5])
+        lines.append(f"\n**Likely Area:** {areas}")
+
+    if draft.mermaid_diagram:
+        state = "included in GitHub issue" if draft.include_mermaid else "hidden"
+        lines.append(f"\n**Flow Diagram:** Mermaid diagram ({state})")
+
+    return _truncate("\n".join(lines), _PREVIEW_TEXT_CAP)
+
+
+@dataclass
+class IssueDraftSession:
+    """Holds live state for an interactive Discord issue-drafting session."""
+
+    author_id: int
+    author_name: str
+    guild_id: Optional[int]
+    guild_name: Optional[str]
+    channel_id: int
+    is_owner: bool
+    command_used: str
+    raw_text: str
+    draft: IssueDraft
+    images: list[IssueImage] = field(default_factory=list)
+    conversation_turns: list[str] = field(default_factory=list)
+    refinement_count: int = 0
+    status_notice: Optional[str] = None
+    busy: bool = False
+    closed: bool = False
+    message: Optional[discord.Message] = None
+
+    @property
+    def has_mockup(self) -> bool:
+        return any(img.source == "mockup" for img in self.images)
+
+
+class IssueDraftView(ui.LayoutView):
+    """Interactive Discord Components V2 card for refining and filing a GitHub issue."""
+
+    def __init__(self, cog: "Issues", session: IssueDraftSession):
+        super().__init__(timeout=DRAFT_TIMEOUT_SECONDS)
+        self.cog = cog
+        self.session = session
+        self.files: list[discord.File] = []
+        self._build()
+
+    def _build(self) -> None:
+        self.clear_items()
+        draft = self.session.draft
+
+        container = ui.Container()
+        container.accent_color = discord.Color.blurple()
+
+        labels_str = " • ".join(f"`{lbl}`" for lbl in (draft.labels or [IDEA_LABEL]))
+        role_hint = (
+            "Owner • Posts straight to GitHub"
+            if self.session.is_owner
+            else "Community • Sent to owner for review"
+        )
+        header_lines = [
+            "### 📝 Issue Draft",
+            f"-# {IDEA_REPO} • {labels_str} • {role_hint}",
+        ]
+        if self.session.status_notice:
+            header_lines.append(f"-# ℹ️ {self.session.status_notice}")
+        container.add_item(ui.TextDisplay("\n".join(header_lines)))
+        container.add_item(ui.Separator())
+
+        container.add_item(ui.TextDisplay(_format_draft_preview(draft)))
+
+        self.files = _build_discord_files(self.session.images)
+        if self.files:
+            container.add_item(ui.Separator())
+            gallery_items = [discord.MediaGalleryItem(media=f) for f in self.files]
+            container.add_item(ui.MediaGallery(*gallery_items))
+
+        if draft.questions:
+            container.add_item(ui.Separator())
+            q_lines = "\n".join(f"{i}. {q}" for i, q in enumerate(draft.questions, start=1))
+            if self.session.is_owner:
+                reply_hint = "Reply to this message to answer or attach screenshots — I'll update this draft in place."
+            else:
+                remaining = max(0, MAX_COMMUNITY_REFINEMENTS - self.session.refinement_count)
+                reply_hint = (
+                    f"Reply to this message to answer or attach screenshots ({remaining} "
+                    f"refinement{'s' if remaining != 1 else ''} left)."
+                )
+            container.add_item(
+                ui.TextDisplay(f"**Clarifying Questions**\n{q_lines}\n-# {reply_hint}")
+            )
+        else:
+            if self.session.is_owner:
+                hint = "Reply to this message to refine further or attach screenshots, or click Post Issue."
+            else:
+                remaining = max(0, MAX_COMMUNITY_REFINEMENTS - self.session.refinement_count)
+                hint = (
+                    f"Reply to refine ({remaining} left) or click Submit for Review."
+                    if remaining > 0
+                    else "Refinement limit reached — click Submit for Review or Cancel."
+                )
+            container.add_item(ui.TextDisplay(f"-# {hint}"))
+
+        container.add_item(ui.Separator())
+
+        row = ui.ActionRow()
+        disabled = self.session.busy or self.session.closed
+
+        submit_btn = ui.Button(
+            label="Post Issue" if self.session.is_owner else "Submit for Review",
+            style=discord.ButtonStyle.success,
+            disabled=disabled,
+        )
+        submit_btn.callback = self._on_submit
+        row.add_item(submit_btn)
+
+        mockup_btn = ui.Button(
+            label="Remove Mockup" if self.session.has_mockup else "Generate Mockup",
+            style=discord.ButtonStyle.primary if not self.session.has_mockup else discord.ButtonStyle.secondary,
+            disabled=disabled,
+        )
+        mockup_btn.callback = self._on_toggle_mockup
+        row.add_item(mockup_btn)
+
+        if draft.mermaid_diagram:
+            diagram_btn = ui.Button(
+                label="Hide Diagram" if draft.include_mermaid else "Include Diagram",
+                style=discord.ButtonStyle.secondary,
+                disabled=disabled,
+            )
+            diagram_btn.callback = self._on_toggle_diagram
+            row.add_item(diagram_btn)
+
+        if self.session.is_owner:
+            raw_btn = ui.Button(
+                label="Post As-Is",
+                style=discord.ButtonStyle.secondary,
+                disabled=disabled,
+            )
+            raw_btn.callback = self._on_post_raw
+            row.add_item(raw_btn)
+
+        cancel_btn = ui.Button(
+            label="Cancel",
+            style=discord.ButtonStyle.danger,
+            disabled=disabled,
+        )
+        cancel_btn.callback = self._on_cancel
+        row.add_item(cancel_btn)
+
+        container.add_item(row)
+        self.add_item(container)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.session.author_id:
+            await interaction.response.send_message(
+                f"{Emojis.WARNING} Only the person who started this issue draft can use these buttons.",
+                ephemeral=True,
+            )
+            return False
+        if self.session.closed:
+            await interaction.response.send_message(
+                f"{Emojis.WARNING} This issue draft is already closed.",
+                ephemeral=True,
+            )
+            return False
+        if self.session.busy:
+            await interaction.response.send_message(
+                f"{Emojis.WARNING} Still working on the previous action — please wait a moment.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: ui.Item,
+    ) -> None:
+        self.session.busy = False
+        from cogs.errors import build_github_error_card, build_unexpected_card
+
+        if isinstance(error, GitHubError):
+            err_view = build_github_error_card(error)
+        else:
+            incident_id = f"ERR-{uuid.uuid4().hex[:6].upper()}"
+            logger.error("IssueDraftView error [%s]: %s", incident_id, error, exc_info=error)
+            err_view = build_unexpected_card(incident_id)
+
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(view=err_view, ephemeral=True)
+            else:
+                await interaction.response.send_message(view=err_view, ephemeral=True)
+        except Exception as exc:
+            logger.error("Failed to send IssueDraftView error card: %s", exc)
+
+    async def on_timeout(self) -> None:
+        if self.session.closed:
+            return
+        self.session.closed = True
+        self.cog._unregister_draft(self.session)
+        if self.session.message:
+            try:
+                expired_view = build_info_card(
+                    title="Issue Draft Expired",
+                    description=f"**{self.session.draft.title}**\nTimed out after 10 minutes of inactivity.",
+                )
+                await self.session.message.edit(view=expired_view, attachments=[])
+            except Exception:
+                pass
+
+    async def _on_submit(self, interaction: discord.Interaction) -> None:
+        self.session.busy = True
+        await interaction.response.defer()
+        try:
+            if self.session.is_owner:
+                issue, asset_result = await self.cog._file_draft_to_github(self.session)
+                self.session.closed = True
+                self.cog._unregister_draft(self.session)
+                open_btn = ui.Button(label="Open Issue", url=issue.url, style=discord.ButtonStyle.link)
+                done_view = build_confirmation_card(
+                    title=f"Issue Filed (#{issue.number})",
+                    description=f"**{issue.title}**\n{issue.url}",
+                    footer=_build_filed_footer(issue, asset_result),
+                    buttons=[open_btn],
+                )
+                await interaction.edit_original_response(view=done_view, attachments=[])
+            else:
+                pending_id, dm_sent = await self.cog._submit_community_draft(self.session)
+                self.session.closed = True
+                self.cog._unregister_draft(self.session)
+                detail = (
+                    "Sent to the bot owner for one-click approval before posting to GitHub."
+                    if dm_sent
+                    else "Saved to the owner review queue (could not DM the owner directly)."
+                )
+                queued_view = build_warning_card(
+                    title=f"Submitted for Review (#{pending_id})",
+                    description=f"**{self.session.draft.title}**\n{detail}",
+                    footer=f"Repository: {IDEA_REPO} • Status: Pending Owner Approval",
+                )
+                await interaction.edit_original_response(view=queued_view, attachments=[])
+        except GitHubError:
+            self.session.busy = False
+            raise
+        except Exception:
+            self.session.busy = False
+            raise
+
+    async def _on_post_raw(self, interaction: discord.Interaction) -> None:
+        if not self.session.is_owner:
+            await interaction.response.send_message(
+                f"{Emojis.ERROR} Only the bot owner can use Post As-Is.",
+                ephemeral=True,
+            )
+            return
+
+        self.session.busy = True
+        await interaction.response.defer()
+        try:
+            issue, asset_result = await self.cog._file_raw_to_github(self.session)
+            self.session.closed = True
+            self.cog._unregister_draft(self.session)
+            open_btn = ui.Button(label="Open Issue", url=issue.url, style=discord.ButtonStyle.link)
+            done_view = build_confirmation_card(
+                title=f"Idea Filed (#{issue.number})",
+                description=f"**{issue.title}**\n{issue.url}",
+                footer=_build_filed_footer(issue, asset_result),
+                buttons=[open_btn],
+            )
+            await interaction.edit_original_response(view=done_view, attachments=[])
+        except Exception:
+            self.session.busy = False
+            raise
+
+    async def _on_toggle_mockup(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        if self.session.has_mockup:
+            self.session.images = [img for img in self.session.images if img.source != "mockup"]
+            self.session.status_notice = "Removed AI mockup."
+            updated = IssueDraftView(self.cog, self.session)
+            await interaction.edit_original_response(view=updated, attachments=updated.files)
+            return
+
+        self.session.busy = True
+        self.session.status_notice = "Generating AI UI mockup…"
+        busy_view = IssueDraftView(self.cog, self.session)
+        await interaction.edit_original_response(view=busy_view, attachments=busy_view.files)
+
+        try:
+            drafter = self.cog._get_drafter()
+            mockup = await drafter.generate_mockup(self.session.draft)
+            if mockup:
+                non_mockups = [img for img in self.session.images if img.source != "mockup"]
+                if len(non_mockups) >= MAX_ISSUE_IMAGES:
+                    non_mockups = non_mockups[: MAX_ISSUE_IMAGES - 1]
+                self.session.images = non_mockups + [mockup]
+                self.session.status_notice = "AI UI mockup attached — review it below!"
+            else:
+                self.session.status_notice = "Mockup generation is unavailable right now (no image model succeeded)."
+        except Exception as exc:
+            logger.warning("Mockup generation failed: %s", exc)
+            self.session.status_notice = "Could not generate a mockup right now."
+        finally:
+            self.session.busy = False
+
+        updated = IssueDraftView(self.cog, self.session)
+        await interaction.edit_original_response(view=updated, attachments=updated.files)
+
+    async def _on_toggle_diagram(self, interaction: discord.Interaction) -> None:
+        self.session.draft.include_mermaid = not self.session.draft.include_mermaid
+        self.session.status_notice = (
+            "Mermaid flow diagram will be included."
+            if self.session.draft.include_mermaid
+            else "Mermaid flow diagram hidden."
+        )
+        updated = IssueDraftView(self.cog, self.session)
+        await interaction.response.edit_message(view=updated, attachments=updated.files)
+
+    async def _on_cancel(self, interaction: discord.Interaction) -> None:
+        self.session.closed = True
+        self.cog._unregister_draft(self.session)
+        cancelled_view = build_info_card(
+            title="Issue Draft Cancelled",
+            description=f"Discarded draft for **{self.session.draft.title}**.",
+        )
+        await interaction.response.edit_message(view=cancelled_view, attachments=[])
+
+
+class ApprovePendingIssueButton(
+    ui.DynamicItem[ui.Button],
+    template=r"issue_approve:(?P<id>[0-9]+)",
+):
+    """Persistent button allowing the bot owner to approve and post a queued community issue."""
+
+    def __init__(self, pending_id: int):
+        self.pending_id = pending_id
+        super().__init__(
+            ui.Button(
+                label="Approve & Post",
+                style=discord.ButtonStyle.success,
+                custom_id=f"issue_approve:{pending_id}",
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: ui.Button,
+        match: re.Match[str],
+    ) -> "ApprovePendingIssueButton":
+        return cls(int(match["id"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot = interaction.client
+        cog: Optional["Issues"] = bot.get_cog("Issues")
+        if cog is None:
+            await interaction.response.send_message(
+                f"{Emojis.ERROR} Issues module is not loaded.",
+                ephemeral=True,
+            )
+            return
+        await cog._handle_owner_decision(interaction, self.pending_id, approve=True)
+
+
+class RejectPendingIssueButton(
+    ui.DynamicItem[ui.Button],
+    template=r"issue_reject:(?P<id>[0-9]+)",
+):
+    """Persistent button allowing the bot owner to reject a queued community issue."""
+
+    def __init__(self, pending_id: int):
+        self.pending_id = pending_id
+        super().__init__(
+            ui.Button(
+                label="Reject",
+                style=discord.ButtonStyle.danger,
+                custom_id=f"issue_reject:{pending_id}",
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: ui.Button,
+        match: re.Match[str],
+    ) -> "RejectPendingIssueButton":
+        return cls(int(match["id"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot = interaction.client
+        cog: Optional["Issues"] = bot.get_cog("Issues")
+        if cog is None:
+            await interaction.response.send_message(
+                f"{Emojis.ERROR} Issues module is not loaded.",
+                ephemeral=True,
+            )
+            return
+        await cog._handle_owner_decision(interaction, self.pending_id, approve=False)
+
+
+class IssueApprovalView(ui.LayoutView):
+    """Persistent Components V2 card DMed to the bot owner to approve or reject a community issue."""
+
+    def __init__(
+        self,
+        *,
+        pending_id: int,
+        requester_name: str,
+        requester_id: int,
+        guild_name: Optional[str],
+        title: str,
+        body_preview: str,
+        labels: list[str],
+        images: Optional[list[IssueImage]] = None,
+    ):
+        super().__init__(timeout=None)
+        self.files = _build_discord_files(images or [])
+
+        container = ui.Container()
+        container.accent_color = discord.Color.gold()
+
+        origin = f"Server: **{guild_name}**" if guild_name else "Direct Message"
+        label_str = " • ".join(f"`{lbl}`" for lbl in (labels or [IDEA_LABEL]))
+        container.add_item(
+            ui.TextDisplay(
+                f"### 📬 Community Issue Request (#{pending_id})\n"
+                f"-# From **{requester_name}** (`{requester_id}`) • {origin} • {label_str}"
+            )
+        )
+        container.add_item(ui.Separator())
+        container.add_item(ui.TextDisplay(f"**{title}**\n\n{_truncate(body_preview, _PREVIEW_TEXT_CAP)}"))
+
+        if self.files:
+            container.add_item(ui.Separator())
+            container.add_item(ui.MediaGallery(*(discord.MediaGalleryItem(media=f) for f in self.files)))
+
+        container.add_item(ui.Separator())
+        row = ui.ActionRow()
+        row.add_item(ApprovePendingIssueButton(pending_id))
+        row.add_item(RejectPendingIssueButton(pending_id))
+        container.add_item(row)
+        self.add_item(container)
+
+
+class Issues(commands.Cog):
+    """Interactive AI-assisted GitHub issue drafting and owner review queue."""
+
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+        self._active_drafts: dict[int, IssueDraftSession] = {}
+        self._user_cooldowns: dict[int, float] = {}
+        self._in_flight_approvals: set[int] = set()
+        self._fallback_model_manager = None
+
+    def _get_drafter(self) -> IssueDrafter:
+        ai_cog = self.bot.get_cog("AI")
+        manager = getattr(ai_cog, "model_manager", None) if ai_cog else None
+        if manager is None:
+            if self._fallback_model_manager is None:
+                from cogs.ai.ai import ModelManager
+                self._fallback_model_manager = ModelManager()
+            manager = self._fallback_model_manager
+        return IssueDrafter(manager)
+
+    def _register_draft(self, session: IssueDraftSession) -> None:
+        if session.message is not None:
+            self._active_drafts[session.message.id] = session
+
+    def _unregister_draft(self, session: IssueDraftSession) -> None:
+        if session.message is not None:
+            self._active_drafts.pop(session.message.id, None)
+
+    async def _upload_session_images(self, images: list[IssueImage]) -> AssetUploadResult:
+        if not images:
+            return AssetUploadResult()
+        payload = [
+            {
+                "filename": img.filename,
+                "data": img.data,
+                "caption": img.caption or img.filename,
+            }
+            for img in images
+        ]
+        return await upload_issue_assets(self.bot.web_client, payload)
+
+    async def _file_draft_to_github(
+        self,
+        session: IssueDraftSession,
+    ) -> tuple[GitHubIssue, AssetUploadResult]:
+        asset_result = await self._upload_session_images(session.images)
+        body = render_github_issue_markdown(
+            session.draft,
+            command_used=session.command_used,
+            requester_name=session.author_name,
+            guild_name=session.guild_name,
+            is_owner=True,
+            uploaded_assets=asset_result.uploaded,
+        )
+        issue = await create_github_issue(
+            self.bot.web_client,
+            title=session.draft.title,
+            body=body,
+            labels=session.draft.labels or [IDEA_LABEL],
+        )
+        return issue, asset_result
+
+    async def _file_raw_to_github(
+        self,
+        session: IssueDraftSession,
+    ) -> tuple[GitHubIssue, AssetUploadResult]:
+        asset_result = await self._upload_session_images(session.images)
+        if not asset_result.uploaded:
+            issue = await create_idea_issue(self.bot.web_client, session.raw_text)
+            return issue, asset_result
+
+        base_body = build_idea_body(session.raw_text)
+        img_lines = "\n\n".join(
+            f"![{(a.caption or a.filename).replace('[', '').replace(']', '')}]({a.url})"
+            for a in asset_result.uploaded
+        )
+        body = f"{base_body}\n\n## Visuals & Attachments\n{img_lines}"
+        issue = await create_github_issue(
+            self.bot.web_client,
+            title=build_idea_title(session.raw_text),
+            body=body,
+            labels=[IDEA_LABEL],
+        )
+        return issue, asset_result
+
+    async def _submit_community_draft(self, session: IssueDraftSession) -> tuple[int, bool]:
+        """Persists a non-owner draft in SQLite and DMs the bot owner for one-click approval."""
+        labels = list(session.draft.labels or [IDEA_LABEL])
+        if "community" not in labels:
+            labels.append("community")
+
+        rendered_body = render_github_issue_markdown(
+            session.draft,
+            command_used=session.command_used,
+            requester_name=session.author_name,
+            guild_name=session.guild_name,
+            is_owner=False,
+            uploaded_assets=(),
+        )
+        attachments_json = serialize_issue_images(session.images)
+
+        pending_id = await self.bot.db_manager.create_pending_issue(
+            requester_id=session.author_id,
+            requester_name=session.author_name,
+            guild_id=session.guild_id,
+            guild_name=session.guild_name,
+            channel_id=session.channel_id,
+            command_used=session.command_used,
+            raw_text=session.raw_text,
+            title=session.draft.title,
+            body=rendered_body,
+            labels_json=json.dumps(labels),
+            mermaid_diagram=session.draft.mermaid_diagram if session.draft.include_mermaid else None,
+            attachments_json=attachments_json,
+        )
+
+        dm_sent = False
+        owner = await _resolve_owner_user(self.bot)
+        if owner is not None:
+            try:
+                approval_view = IssueApprovalView(
+                    pending_id=pending_id,
+                    requester_name=session.author_name,
+                    requester_id=session.author_id,
+                    guild_name=session.guild_name,
+                    title=session.draft.title,
+                    body_preview=rendered_body,
+                    labels=labels,
+                    images=session.images,
+                )
+                dm_msg = await owner.send(view=approval_view, files=approval_view.files)
+                dm_sent = True
+                if getattr(dm_msg, "channel", None) and getattr(dm_msg, "id", None):
+                    await self.bot.db_manager.set_pending_issue_dm_message(
+                        pending_id,
+                        dm_msg.channel.id,
+                        dm_msg.id,
+                    )
+            except Exception as exc:
+                logger.warning("Failed to DM owner for pending issue #%s: %s", pending_id, exc)
+        return pending_id, dm_sent
+
+    async def _handle_owner_decision(
+        self,
+        interaction: discord.Interaction,
+        pending_id: int,
+        *,
+        approve: bool,
+    ) -> None:
+        if not await self.bot.is_owner(interaction.user):
+            await interaction.response.send_message(
+                f"{Emojis.ERROR} Only the bot owner can review community issue submissions.",
+                ephemeral=True,
+            )
+            return
+
+        if pending_id in self._in_flight_approvals:
+            await interaction.response.send_message(
+                f"{Emojis.WARNING} This submission is already being processed.",
+                ephemeral=True,
+            )
+            return
+
+        row = await self.bot.db_manager.get_pending_issue(pending_id)
+        if not row:
+            await interaction.response.send_message(
+                f"{Emojis.WARNING} Pending issue `#{pending_id}` was not found.",
+                ephemeral=True,
+            )
+            return
+
+        if row.get("status") != "pending":
+            await interaction.response.send_message(
+                f"{Emojis.WARNING} Submission `#{pending_id}` was already marked as **{row.get('status')}**.",
+                ephemeral=True,
+            )
+            return
+
+        if not approve:
+            resolved = await self.bot.db_manager.resolve_pending_issue(
+                pending_id,
+                status="rejected",
+                reviewed_by=interaction.user.id,
+                clear_attachments=True,
+            )
+            if not resolved:
+                await interaction.response.send_message(
+                    f"{Emojis.WARNING} Submission `#{pending_id}` was already resolved.",
+                    ephemeral=True,
+                )
+                return
+            rejected_view = build_info_card(
+                title=f"Submission Rejected (#{pending_id})",
+                description=f"**{row['title']}**\nSubmitted by **{row['requester_name']}**.",
+                footer="Not posted to GitHub",
+            )
+            await interaction.response.edit_message(view=rejected_view, attachments=[])
+            return
+
+        self._in_flight_approvals.add(pending_id)
+        await interaction.response.defer()
+        try:
+            images = deserialize_issue_images(row.get("attachments_json"))
+            asset_result = await self._upload_session_images(images)
+
+            body = row["body"]
+            if asset_result.uploaded:
+                img_lines = "\n\n".join(
+                    f"![{(a.caption or a.filename).replace('[', '').replace(']', '')}]({a.url})"
+                    for a in asset_result.uploaded
+                )
+                if "\n\n---\n" in body:
+                    head, tail = body.rsplit("\n\n---\n", 1)
+                    body = f"{head}\n\n## Visuals & Attachments\n{img_lines}\n\n---\n{tail}"
+                else:
+                    body = f"{body}\n\n## Visuals & Attachments\n{img_lines}"
+
+            try:
+                labels = json.loads(row.get("labels_json") or "[]")
+                if not isinstance(labels, list):
+                    labels = [IDEA_LABEL, "community"]
+            except Exception:
+                labels = [IDEA_LABEL, "community"]
+
+            issue = await create_github_issue(
+                self.bot.web_client,
+                title=row["title"],
+                body=body,
+                labels=labels,
+            )
+
+            await self.bot.db_manager.resolve_pending_issue(
+                pending_id,
+                status="approved",
+                reviewed_by=interaction.user.id,
+                github_issue_number=issue.number,
+                github_issue_url=issue.url,
+                clear_attachments=True,
+            )
+
+            open_btn = ui.Button(label="Open Issue", url=issue.url, style=discord.ButtonStyle.link)
+            approved_view = build_confirmation_card(
+                title=f"Approved & Filed (#{issue.number})",
+                description=(
+                    f"**{issue.title}**\n{issue.url}\n"
+                    f"-# Originally submitted by **{row['requester_name']}** (request #{pending_id})"
+                ),
+                footer=_build_filed_footer(issue, asset_result),
+                buttons=[open_btn],
+            )
+            await interaction.edit_original_response(view=approved_view, attachments=[])
+
+            # Best-effort notification to the original requester
+            try:
+                requester = self.bot.get_user(row["requester_id"]) or await self.bot.fetch_user(row["requester_id"])
+                if requester is not None:
+                    notify_view = build_confirmation_card(
+                        title=f"Your Issue Was Approved (#{issue.number})",
+                        description=f"**{issue.title}**\n{issue.url}",
+                        footer=f"Repository: {IDEA_REPO}",
+                        buttons=[ui.Button(label="Open Issue", url=issue.url, style=discord.ButtonStyle.link)],
+                    )
+                    await requester.send(view=notify_view)
+            except Exception:
+                pass
+        except GitHubError as exc:
+            from cogs.errors import build_github_error_card
+
+            await interaction.followup.send(view=build_github_error_card(exc), ephemeral=True)
+        except Exception as exc:
+            from cogs.errors import build_unexpected_card
+
+            incident_id = f"ERR-{uuid.uuid4().hex[:6].upper()}"
+            logger.error("Owner issue approval error [%s]: %s", incident_id, exc, exc_info=exc)
+            await interaction.followup.send(view=build_unexpected_card(incident_id), ephemeral=True)
+        finally:
+            self._in_flight_approvals.discard(pending_id)
+
+    @commands.command(name="idea", aliases=["issue"])
+    async def idea(self, ctx: Context, *, text: str):
+        """Drafts and files a structured GitHub issue on spl1ce0/spl1ceAI with interactive AI Q&A."""
+        cleaned = text.strip()
+        if not cleaned:
+            await ctx.reply(f"{Emojis.WARNING} Please provide some text for the idea.")
+            return
+
+        is_owner = await self.bot.is_owner(ctx.author)
+        if not is_owner:
+            now = time.monotonic()
+            expires_at = self._user_cooldowns.get(ctx.author.id, 0.0)
+            if expires_at > now:
+                retry_after = expires_at - now
+                raise commands.CommandOnCooldown(
+                    commands.Cooldown(1, COMMUNITY_COOLDOWN_SECONDS),
+                    retry_after,
+                    commands.BucketType.user,
+                )
+            self._user_cooldowns[ctx.author.id] = now + COMMUNITY_COOLDOWN_SECONDS
+
+        # Collect image attachments from the trigger message and any replied-to message
+        images: list[IssueImage] = []
+        raw_input = cleaned
+        trigger_msg = getattr(ctx, "message", None)
+        images.extend(await _collect_message_images(trigger_msg, remaining_slots=MAX_ISSUE_IMAGES))
+
+        ref = getattr(trigger_msg, "reference", None)
+        if ref is not None:
+            ref_msg = getattr(ref, "resolved", None)
+            if ref_msg is None and getattr(ref, "message_id", None) and getattr(ctx, "channel", None):
+                try:
+                    ref_msg = await ctx.channel.fetch_message(ref.message_id)
+                except Exception:
+                    ref_msg = None
+            if isinstance(ref_msg, discord.Message):
+                ref_content = (ref_msg.content or "").strip()
+                if ref_content:
+                    raw_input = f"{cleaned}\n\nReferenced message context:\n{ref_content}"
+                remaining = MAX_ISSUE_IMAGES - len(images)
+                if remaining > 0:
+                    images.extend(await _collect_message_images(ref_msg, remaining_slots=remaining))
+
+        status_notice: Optional[str] = None
+        async with ctx.typing():
+            try:
+                drafter = self._get_drafter()
+                draft = await drafter.draft_issue(raw_input, images=images)
+            except AIError:
+                if not is_owner:
+                    # Refund cooldown if AI failed before a draft could even be generated
+                    self._user_cooldowns.pop(ctx.author.id, None)
+                    raise
+                logger.warning("AI issue drafting unavailable for owner; falling back to raw draft.")
+                draft = build_raw_draft(cleaned)
+                status_notice = "AI drafting is temporarily unavailable — showing your raw draft."
+
+        command_used = getattr(ctx, "invoked_with", None) or "idea"
+        session = IssueDraftSession(
+            author_id=ctx.author.id,
+            author_name=getattr(ctx.author, "display_name", None) or str(ctx.author),
+            guild_id=ctx.guild.id if getattr(ctx, "guild", None) else None,
+            guild_name=ctx.guild.name if getattr(ctx, "guild", None) else None,
+            channel_id=ctx.channel.id if getattr(ctx, "channel", None) else 0,
+            is_owner=is_owner,
+            command_used=command_used,
+            raw_text=cleaned,
+            draft=draft,
+            images=images,
+            status_notice=status_notice,
+        )
+
+        view = IssueDraftView(self, session)
+        if view.files:
+            sent = await ctx.reply(view=view, files=view.files)
+        else:
+            sent = await ctx.reply(view=view)
+        session.message = sent
+        self._register_draft(session)
+
+    @commands.Cog.listener("on_message")
+    async def on_draft_reply(self, message: discord.Message) -> None:
+        """Handles user replies to an active issue draft card to refine the draft in place."""
+        if message.author.bot:
+            return
+        ref = getattr(message, "reference", None)
+        if not ref or not getattr(ref, "message_id", None):
+            return
+
+        session = self._active_drafts.get(ref.message_id)
+        if session is None or session.closed:
+            return
+        if message.author.id != session.author_id:
+            return
+        if getattr(message.channel, "id", None) != session.channel_id:
+            return
+        if session.busy:
+            return
+
+        if not session.is_owner and session.refinement_count >= MAX_COMMUNITY_REFINEMENTS:
+            try:
+                await message.reply(
+                    f"{Emojis.WARNING} You've reached the {MAX_COMMUNITY_REFINEMENTS}-round refinement limit for this draft. "
+                    "Click **Submit for Review** or **Cancel** on the card above.",
+                    mention_author=False,
+                )
+            except Exception:
+                pass
+            return
+
+        reply_text = (message.content or "").strip()
+        remaining_slots = MAX_ISSUE_IMAGES - len([img for img in session.images if img.source != "mockup"])
+        new_images = await _collect_message_images(message, remaining_slots=max(0, remaining_slots))
+
+        if not reply_text and not new_images:
+            return
+
+        session.busy = True
+        try:
+            await message.add_reaction("🔄")
+        except Exception:
+            pass
+
+        try:
+            if new_images:
+                mockups = [img for img in session.images if img.source == "mockup"]
+                attachments = [img for img in session.images if img.source != "mockup"] + new_images
+                attachments = attachments[:MAX_ISSUE_IMAGES]
+                if mockups and len(attachments) < MAX_ISSUE_IMAGES:
+                    session.images = attachments + mockups[:1]
+                else:
+                    session.images = attachments
+
+            if reply_text:
+                session.conversation_turns.append(reply_text)
+            elif new_images:
+                session.conversation_turns.append(
+                    f"Attached {len(new_images)} additional screenshot(s): "
+                    + ", ".join(img.filename for img in new_images)
+                )
+
+            drafter = self._get_drafter()
+            updated_draft = await drafter.draft_issue(
+                session.raw_text,
+                images=session.images,
+                conversation_turns=session.conversation_turns,
+                current_draft=session.draft,
+            )
+            updated_draft.include_mermaid = (
+                session.draft.include_mermaid if session.draft.mermaid_diagram else bool(updated_draft.mermaid_diagram)
+            )
+            session.draft = updated_draft
+            session.refinement_count += 1
+            session.status_notice = f"Updated draft from your reply (#{session.refinement_count})."
+        except AIError as exc:
+            logger.warning("Issue draft refinement failed: %s", exc)
+            session.status_notice = f"Could not refine right now ({exc}); kept previous draft."
+        except Exception as exc:
+            logger.error("Unexpected error refining issue draft: %s", exc, exc_info=True)
+            session.status_notice = "Unexpected error while refining — kept previous draft."
+        finally:
+            session.busy = False
+            try:
+                await message.remove_reaction("🔄", self.bot.user)
+            except Exception:
+                pass
+
+        if session.message is not None and not session.closed:
+            updated_view = IssueDraftView(self, session)
+            try:
+                await session.message.edit(view=updated_view, attachments=updated_view.files)
+            except Exception as exc:
+                logger.warning("Failed to update issue draft card after reply: %s", exc)
+
+
+async def setup(bot: commands.Bot) -> None:
+    bot.add_dynamic_items(ApprovePendingIssueButton, RejectPendingIssueButton)
+    await bot.add_cog(Issues(bot))

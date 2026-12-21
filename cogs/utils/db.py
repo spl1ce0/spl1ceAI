@@ -262,6 +262,30 @@ class DatabaseManager:
                 "expires_at REAL NOT NULL, "
                 "created_at REAL NOT NULL)"
             )
+            await cursor.execute(
+                "CREATE TABLE IF NOT EXISTS pending_issues ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "requester_id INTEGER NOT NULL, "
+                "requester_name TEXT NOT NULL, "
+                "guild_id INTEGER, "
+                "guild_name TEXT, "
+                "channel_id INTEGER, "
+                "command_used TEXT NOT NULL DEFAULT 'issue', "
+                "raw_text TEXT NOT NULL, "
+                "title TEXT NOT NULL, "
+                "body TEXT NOT NULL, "
+                "labels_json TEXT NOT NULL DEFAULT '[]', "
+                "mermaid_diagram TEXT, "
+                "attachments_json TEXT NOT NULL DEFAULT '[]', "
+                "status TEXT NOT NULL DEFAULT 'pending', "
+                "reviewed_by INTEGER, "
+                "github_issue_number INTEGER, "
+                "github_issue_url TEXT, "
+                "dm_message_id INTEGER, "
+                "dm_channel_id INTEGER, "
+                "created_at TEXT DEFAULT CURRENT_TIMESTAMP, "
+                "reviewed_at TEXT)"
+            )
 
             # --- Performance Indexes ---
             await cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_economy_balance ON user_economy (balance DESC)")
@@ -275,6 +299,7 @@ class DatabaseManager:
             await cursor.execute("CREATE INDEX IF NOT EXISTS idx_guild_chatbot_channels_guild ON guild_chatbot_channels (guild_id, position)")
             await cursor.execute("CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_user ON dashboard_sessions (user_id)")
             await cursor.execute("CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_expires ON dashboard_sessions (expires_at)")
+            await cursor.execute("CREATE INDEX IF NOT EXISTS idx_pending_issues_status ON pending_issues (status, created_at DESC)")
 
             await self.db.commit()
 
@@ -2159,3 +2184,154 @@ class DatabaseManager:
             deleted = cursor.get_cursor().rowcount
             await self.db.commit()
             return deleted
+
+    # =========================================================================
+    # --- PENDING COMMUNITY ISSUES QUEUE ---
+    # =========================================================================
+
+    async def create_pending_issue(
+        self,
+        *,
+        requester_id: int,
+        requester_name: str,
+        guild_id: Optional[int],
+        guild_name: Optional[str],
+        channel_id: Optional[int],
+        command_used: str,
+        raw_text: str,
+        title: str,
+        body: str,
+        labels_json: str = "[]",
+        mermaid_diagram: Optional[str] = None,
+        attachments_json: str = "[]",
+    ) -> int:
+        """Persists a community issue draft awaiting owner approval and returns its row ID."""
+        async with self.db.cursor() as cursor:
+            await cursor.execute(
+                "INSERT INTO pending_issues ("
+                "requester_id, requester_name, guild_id, guild_name, channel_id, "
+                "command_used, raw_text, title, body, labels_json, mermaid_diagram, attachments_json"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    int(requester_id),
+                    requester_name,
+                    int(guild_id) if guild_id is not None else None,
+                    guild_name,
+                    int(channel_id) if channel_id is not None else None,
+                    command_used,
+                    raw_text,
+                    title,
+                    body,
+                    labels_json,
+                    mermaid_diagram,
+                    attachments_json,
+                ),
+            )
+            row_id = cursor.get_cursor().lastrowid
+            await self.db.commit()
+            return int(row_id)
+
+    async def get_pending_issue(self, pending_id: int) -> Optional[dict]:
+        """Retrieves a pending issue submission by its integer ID."""
+        async with self.db.cursor() as cursor:
+            await cursor.execute(
+                "SELECT id, requester_id, requester_name, guild_id, guild_name, channel_id, "
+                "command_used, raw_text, title, body, labels_json, mermaid_diagram, attachments_json, "
+                "status, reviewed_by, github_issue_number, github_issue_url, "
+                "dm_message_id, dm_channel_id, created_at, reviewed_at "
+                "FROM pending_issues WHERE id = ?",
+                (int(pending_id),),
+            )
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+    async def list_pending_issues(
+        self,
+        *,
+        status: Optional[str] = "pending",
+        limit: int = 50,
+    ) -> List[dict]:
+        """Lists pending issue submissions (newest first) for owner review or dashboard views."""
+        capped_limit = max(1, min(int(limit), 200))
+        async with self.db.cursor() as cursor:
+            if status:
+                await cursor.execute(
+                    "SELECT id, requester_id, requester_name, guild_id, guild_name, channel_id, "
+                    "command_used, raw_text, title, body, labels_json, mermaid_diagram, "
+                    "status, reviewed_by, github_issue_number, github_issue_url, "
+                    "dm_message_id, dm_channel_id, created_at, reviewed_at "
+                    "FROM pending_issues WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status, capped_limit),
+                )
+            else:
+                await cursor.execute(
+                    "SELECT id, requester_id, requester_name, guild_id, guild_name, channel_id, "
+                    "command_used, raw_text, title, body, labels_json, mermaid_diagram, "
+                    "status, reviewed_by, github_issue_number, github_issue_url, "
+                    "dm_message_id, dm_channel_id, created_at, reviewed_at "
+                    "FROM pending_issues ORDER BY id DESC LIMIT ?",
+                    (capped_limit,),
+                )
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+
+    async def set_pending_issue_dm_message(
+        self,
+        pending_id: int,
+        dm_channel_id: int,
+        dm_message_id: int,
+    ) -> None:
+        """Records the owner DM message ID for a pending issue review card."""
+        async with self.db.cursor() as cursor:
+            await cursor.execute(
+                "UPDATE pending_issues SET dm_channel_id = ?, dm_message_id = ? WHERE id = ?",
+                (int(dm_channel_id), int(dm_message_id), int(pending_id)),
+            )
+            await self.db.commit()
+
+    async def resolve_pending_issue(
+        self,
+        pending_id: int,
+        *,
+        status: str,
+        reviewed_by: int,
+        github_issue_number: Optional[int] = None,
+        github_issue_url: Optional[str] = None,
+        clear_attachments: bool = True,
+    ) -> bool:
+        """Atomically transitions a pending issue from 'pending' to a final status.
+
+        Returns True if the transition succeeded, or False if it was already resolved.
+        """
+        async with self.db.cursor() as cursor:
+            if clear_attachments:
+                await cursor.execute(
+                    "UPDATE pending_issues "
+                    "SET status = ?, reviewed_by = ?, github_issue_number = ?, github_issue_url = ?, "
+                    "attachments_json = '[]', reviewed_at = CURRENT_TIMESTAMP "
+                    "WHERE id = ? AND status = 'pending'",
+                    (
+                        status,
+                        int(reviewed_by),
+                        int(github_issue_number) if github_issue_number is not None else None,
+                        github_issue_url,
+                        int(pending_id),
+                    ),
+                )
+            else:
+                await cursor.execute(
+                    "UPDATE pending_issues "
+                    "SET status = ?, reviewed_by = ?, github_issue_number = ?, github_issue_url = ?, "
+                    "reviewed_at = CURRENT_TIMESTAMP "
+                    "WHERE id = ? AND status = 'pending'",
+                    (
+                        status,
+                        int(reviewed_by),
+                        int(github_issue_number) if github_issue_number is not None else None,
+                        github_issue_url,
+                        int(pending_id),
+                    ),
+                )
+            updated = cursor.get_cursor().rowcount > 0
+            await self.db.commit()
+            return updated

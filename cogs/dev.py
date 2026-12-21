@@ -3,8 +3,7 @@ from discord.ext.commands import Context, GuildConverter
 
 import discord
 from cogs.utils.constants import Emojis
-from cogs.utils.cards import build_confirmation_card, send_confirmation, send_info, send_warning
-from cogs.utils.github import IDEA_LABEL, IDEA_REPO, create_idea_issue
+from cogs.utils.cards import send_confirmation, send_info, send_warning
 from discord import ui
 import typing
 from typing import Optional
@@ -635,31 +634,6 @@ class Dev(cmds.Cog):
         from cogs.utils.cards import build_guild_welcome_card
         view = build_guild_welcome_card(self.bot)
         await ctx.reply(view=view, ephemeral=True)
-
-    @cmds.command(name="idea", aliases=["issue"])
-    @cmds.is_owner()
-    async def idea(self, ctx: Context, *, text: str):
-        """[Owner Only] Files a project idea as a GitHub issue on spl1ce0/spl1ceAI."""
-        cleaned = text.strip()
-        if not cleaned:
-            await ctx.reply(f"{Emojis.WARNING} Please provide some text for the idea.")
-            return
-
-        issue = await create_idea_issue(self.bot.web_client, cleaned)
-
-        open_btn = ui.Button(label="Open Issue", url=issue.url, style=discord.ButtonStyle.link)
-        footer = (
-            f"Repository: {IDEA_REPO} • Label: {IDEA_LABEL}"
-            if issue.labeled
-            else f"Repository: {IDEA_REPO} • Created without '{IDEA_LABEL}' label"
-        )
-        view = build_confirmation_card(
-            title=f"Idea Filed (#{issue.number})",
-            description=f"**{issue.title}**\n{issue.url}",
-            footer=footer,
-            buttons=[open_btn],
-        )
-        await ctx.reply(view=view)
 
 
 class LogFileSelect(discord.ui.Select):
