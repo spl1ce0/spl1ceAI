@@ -636,7 +636,7 @@ class Dev(cmds.Cog):
         view = build_guild_welcome_card(self.bot)
         await ctx.reply(view=view, ephemeral=True)
 
-    @cmds.command(name="idea")
+    @cmds.command(name="idea", aliases=["issue"])
     @cmds.is_owner()
     async def idea(self, ctx: Context, *, text: str):
         """[Owner Only] Files a project idea as a GitHub issue on spl1ce0/spl1ceAI."""
