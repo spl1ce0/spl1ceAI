@@ -15,35 +15,20 @@ from cogs.utils.github import (
 logger = logging.getLogger(__name__)
 
 MAX_DRAFT_QUESTIONS = 3
-MAX_ACCEPTANCE_CRITERIA = 6
-MAX_LIKELY_AREAS = 5
-MAX_DRAFT_LABELS = 4
+MAX_BEHAVIOR_POINTS = 6
+MAX_DRAFT_LABELS = 3
 MAX_ISSUE_IMAGES = 4
 
-_VALID_MERMAID_PREFIXES = (
-    "flowchart",
-    "graph",
-    "sequenceDiagram",
-    "stateDiagram",
-    "classDiagram",
-    "erDiagram",
+PRODUCT_OVERVIEW = (
+    "spl1ceAI is a Discord bot with AI chat (text, vision, image generation), "
+    "server settings, mini-games (Blackjack, Connect 4, economy), utility commands "
+    "(YouTube-to-MP3, quote cards, avatar/invite/support), and a companion web dashboard."
 )
 
-REPO_ARCHITECTURE_CONTEXT = """Repository: spl1ce0/spl1ceAI (Python discord.py 2.x bot with Components V2 UI + SQLite via asqlite)
-Key cogs & subsystems:
-- cogs/ai/ (`AI` cog, `ai.py`, `context.py`, `math_renderer.py`, `models.json`): hosted Gemini failover pipeline, BYOK providers (Gemini/OpenAI/Anthropic/Grok/DeepSeek/GLM), vision, image gen, weekly token quotas, `/ask`, `/summarize`, `/summon`, `/quota`, multi-channel chatbot.
-- cogs/games/ (`Games` cog): Blackjack, Connect 4 (MCTS/PvP/matchmaking), `/wallet`, `/daily`.
-- cogs/settings.py (`Settings` cog): `/settings` Components V2 UI for prefix, chatbot channels, log channel, reply ping, BYOK keys/models, custom prompt, footer toggles.
-- cogs/billing/ (`Billing` cog): `/premium`, Polar.sh webhooks, `cogs/dashboard_api.py` OAuth2 REST API for the web dashboard.
-- cogs/analytics/ (`Analytics` cog): owner telemetry dashboard, Matplotlib charts, server/user audit dossiers.
-- cogs/tools.py (`Tools` cog): `/ytmp3`, `/avatar`, `/invite`, `/support`.
-- cogs/fun.py (`Fun` cog): `/quote` (+ message context menu), `/are_you_alive`, `/sealion`, `/ban`.
-- cogs/issues.py (`Issues` cog): interactive `!issue` / `!idea` GitHub issue builder with AI Q&A, screenshot/mockup uploads, and owner DM approval queue.
-- cogs/dev.py (`Dev` cog): owner-only `!extensions`, `!update bot`, `!update web`, `!restart`, `!commands`, `!logs`, `!set_premium`, `/inspect`, `/blacklist`, `/givemoney`.
-- cogs/help.py (`Help` cog): `/help` interactive command browser.
-- cogs/errors.py (`ErrorHandler` cog): global error handler turning custom `BotError` exceptions into Components V2 error cards.
-- cogs/utils/: `db.py` (`DatabaseManager`), `cards.py` (Components V2 notification cards), `github.py`, `issue_drafter.py`, `constants.py`, `exceptions.py`.
-Conventions: Discord Components V2 (`ui.LayoutView`/`ui.Container`), custom `BotError` exceptions, prefix-only vs hybrid commands, `PRAGMA table_info` SQLite migrations, `unittest` tests in `tests/`."""
+_MOCKUP_REQUEST_RE = re.compile(
+    r"\b(?:generate|create|make|add|draw|show)\b.*\b(?:mockup|mock-up|wireframe|visual|image)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -59,19 +44,29 @@ class IssueImage:
 
 @dataclass
 class IssueDraft:
-    """Structured GitHub issue draft produced and refined by AI."""
+    """Concise, behavior-focused GitHub issue draft."""
 
     title: str
     summary: str
-    details: str = ""
-    acceptance_criteria: list[str] = field(default_factory=list)
-    likely_areas: list[str] = field(default_factory=list)
+    expected_behavior: list[str] = field(default_factory=list)
     labels: list[str] = field(default_factory=lambda: [IDEA_LABEL])
-    questions: list[str] = field(default_factory=list)
-    mermaid_diagram: Optional[str] = None
-    include_mermaid: bool = True
-    mockup_prompt: Optional[str] = None
+    issue_type: str = "idea"  # "idea" or "bug"
     ai_generated: bool = True
+
+
+@dataclass
+class IssueTurnResult:
+    """Result of one collaborative AI turn: either ask clarifying questions or present a coherent draft."""
+
+    needs_clarification: bool
+    understanding: str
+    questions: list[str]
+    draft: IssueDraft
+
+
+def is_mockup_request(text: str) -> bool:
+    """Returns True when a user reply explicitly asks the bot to generate a visual mockup."""
+    return bool(_MOCKUP_REQUEST_RE.search(text or ""))
 
 
 def serialize_issue_images(images: Sequence[IssueImage]) -> str:
@@ -125,20 +120,16 @@ def deserialize_issue_images(raw_json: Optional[str]) -> list[IssueImage]:
     return images
 
 
-def build_raw_draft(raw_text: str) -> IssueDraft:
+def build_raw_draft(raw_text: str, *, issue_type: str = "idea") -> IssueDraft:
     """Creates a minimal non-AI draft directly from the user's raw text."""
     cleaned = raw_text.strip()
+    labels = ["bug"] if issue_type == "bug" else [IDEA_LABEL]
     return IssueDraft(
         title=build_idea_title(cleaned),
         summary=cleaned,
-        details="",
-        acceptance_criteria=[],
-        likely_areas=[],
-        labels=[IDEA_LABEL],
-        questions=[],
-        mermaid_diagram=None,
-        include_mermaid=False,
-        mockup_prompt=None,
+        expected_behavior=[],
+        labels=labels,
+        issue_type=issue_type,
         ai_generated=False,
     )
 
@@ -162,7 +153,7 @@ def _clean_string_list(value, limit: int) -> list[str]:
     return out
 
 
-def _sanitize_labels(raw_labels) -> list[str]:
+def _sanitize_labels(raw_labels, *, issue_type: str = "idea") -> list[str]:
     allowed = set(LABEL_METADATA.keys()) - {"community"}
     cleaned: list[str] = []
     if isinstance(raw_labels, list):
@@ -172,28 +163,15 @@ def _sanitize_labels(raw_labels) -> list[str]:
                 cleaned.append(name)
             if len(cleaned) >= MAX_DRAFT_LABELS:
                 break
+
+    default_label = "bug" if issue_type == "bug" else IDEA_LABEL
     if not cleaned:
-        cleaned.append(IDEA_LABEL)
-    elif IDEA_LABEL not in cleaned and "bug" not in cleaned:
+        cleaned.append(default_label)
+    elif issue_type == "bug" and "bug" not in cleaned:
+        cleaned.insert(0, "bug")
+    elif issue_type != "bug" and IDEA_LABEL not in cleaned and "bug" not in cleaned:
         cleaned.insert(0, IDEA_LABEL)
     return cleaned[:MAX_DRAFT_LABELS]
-
-
-def _sanitize_mermaid(raw_diagram) -> Optional[str]:
-    if not raw_diagram or not isinstance(raw_diagram, str):
-        return None
-    text = raw_diagram.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:mermaid)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text).strip()
-    if not text:
-        return None
-    first_line = text.splitlines()[0].strip()
-    if not any(first_line.startswith(prefix) for prefix in _VALID_MERMAID_PREFIXES):
-        return None
-    if len(text) > 1500:
-        return None
-    return text
 
 
 def _extract_json_object(raw_response: str) -> Optional[dict]:
@@ -201,14 +179,12 @@ def _extract_json_object(raw_response: str) -> Optional[dict]:
         return None
     text = raw_response.strip()
 
-    # Try fenced JSON block first
     fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
     candidates = []
     if fenced:
         candidates.append(fenced.group(1))
     candidates.append(text)
 
-    # Also try outermost braces slice
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
@@ -224,44 +200,60 @@ def _extract_json_object(raw_response: str) -> Optional[dict]:
     return None
 
 
-def parse_draft_json(raw_response: str, fallback_text: str) -> IssueDraft:
-    """Parses the LLM's structured JSON response into an IssueDraft with safe fallbacks."""
+def parse_turn_json(
+    raw_response: str,
+    fallback_text: str,
+    *,
+    issue_type: str = "idea",
+    force_draft: bool = False,
+) -> IssueTurnResult:
+    """Parses the LLM JSON output into an IssueTurnResult (clarify vs ready draft)."""
     data = _extract_json_object(raw_response)
     if not data:
-        logger.warning("IssueDrafter received non-JSON model output; falling back to structured text.")
+        logger.warning("IssueDrafter received non-JSON model output; falling back to concise draft.")
         cleaned_fallback = (raw_response or fallback_text).strip()
-        return IssueDraft(
+        draft = IssueDraft(
             title=build_idea_title(fallback_text),
-            summary=cleaned_fallback[:1200] or fallback_text.strip(),
-            labels=[IDEA_LABEL],
-            questions=[],
+            summary=cleaned_fallback[:500] or fallback_text.strip(),
+            expected_behavior=[],
+            labels=_sanitize_labels([], issue_type=issue_type),
+            issue_type=issue_type,
             ai_generated=True,
         )
+        return IssueTurnResult(
+            needs_clarification=False,
+            understanding="",
+            questions=[],
+            draft=draft,
+        )
 
-    raw_title = str(data.get("title") or "").strip() or fallback_text
+    draft_data = data.get("draft") if isinstance(data.get("draft"), dict) else data
+    raw_title = str(draft_data.get("title") or "").strip() or fallback_text
     title = build_idea_title(raw_title)
-    summary = str(data.get("summary") or "").strip() or fallback_text.strip()
-    details = str(data.get("details") or "").strip()
-    acceptance_criteria = _clean_string_list(data.get("acceptance_criteria"), MAX_ACCEPTANCE_CRITERIA)
-    likely_areas = _clean_string_list(data.get("likely_areas"), MAX_LIKELY_AREAS)
-    labels = _sanitize_labels(data.get("labels"))
+    summary = str(draft_data.get("summary") or "").strip() or fallback_text.strip()
+    expected_behavior = _clean_string_list(
+        draft_data.get("expected_behavior") or draft_data.get("acceptance_criteria"),
+        MAX_BEHAVIOR_POINTS,
+    )
+    labels = _sanitize_labels(draft_data.get("labels"), issue_type=issue_type)
     questions = _clean_string_list(data.get("questions"), MAX_DRAFT_QUESTIONS)
-    mermaid_diagram = _sanitize_mermaid(data.get("mermaid_diagram"))
-    mockup_prompt_raw = str(data.get("mockup_prompt") or "").strip()
-    mockup_prompt = mockup_prompt_raw[:400] if mockup_prompt_raw else None
+    understanding = str(data.get("understanding") or "").strip()
 
-    return IssueDraft(
+    needs_clarification = bool(data.get("needs_clarification")) and bool(questions) and not force_draft
+
+    draft = IssueDraft(
         title=title,
         summary=summary,
-        details=details,
-        acceptance_criteria=acceptance_criteria,
-        likely_areas=likely_areas,
+        expected_behavior=expected_behavior,
         labels=labels,
-        questions=questions,
-        mermaid_diagram=mermaid_diagram,
-        include_mermaid=bool(mermaid_diagram),
-        mockup_prompt=mockup_prompt,
+        issue_type=issue_type,
         ai_generated=True,
+    )
+    return IssueTurnResult(
+        needs_clarification=needs_clarification,
+        understanding=understanding,
+        questions=[] if force_draft else questions,
+        draft=draft,
     )
 
 
@@ -273,28 +265,17 @@ def render_github_issue_markdown(
     guild_name: Optional[str] = None,
     is_owner: bool = True,
     uploaded_assets: Optional[Sequence[UploadedAsset]] = None,
-    include_mermaid: Optional[bool] = None,
 ) -> str:
-    """Renders a contributor-ready GitHub issue Markdown body from an IssueDraft."""
+    """Renders a concise, value-dense GitHub issue Markdown body from an IssueDraft."""
     sections: list[str] = []
 
     if draft.summary:
-        sections.append(f"## Summary\n{draft.summary.strip()}")
+        sections.append(draft.summary.strip())
 
-    if draft.details:
-        sections.append(f"## Details & Expected Behavior\n{draft.details.strip()}")
-
-    if draft.acceptance_criteria:
-        checklist = "\n".join(f"- [ ] {item}" for item in draft.acceptance_criteria)
-        sections.append(f"## Acceptance Criteria\n{checklist}")
-
-    if draft.likely_areas:
-        areas = ", ".join(f"`{area}`" for area in draft.likely_areas)
-        sections.append(f"## Likely Area\n{areas}")
-
-    show_mermaid = draft.include_mermaid if include_mermaid is None else include_mermaid
-    if show_mermaid and draft.mermaid_diagram:
-        sections.append(f"## Flow Diagram\n```mermaid\n{draft.mermaid_diagram}\n```")
+    if draft.expected_behavior:
+        heading = "## Expected Behavior"
+        bullets = "\n".join(f"- {item}" for item in draft.expected_behavior)
+        sections.append(f"{heading}\n{bullets}")
 
     if uploaded_assets:
         img_lines = []
@@ -315,85 +296,102 @@ def render_github_issue_markdown(
     return f"{body}\n\n---\n{footer}"
 
 
-def _build_draft_prompt(
+def _build_turn_prompt(
     raw_text: str,
     *,
+    issue_type: str = "idea",
     conversation_turns: Optional[Sequence[str]] = None,
     current_draft: Optional[IssueDraft] = None,
     has_images: bool = False,
+    force_draft: bool = False,
 ) -> str:
     allowed_labels = ", ".join(sorted(set(LABEL_METADATA.keys()) - {"community"}))
+    kind_hint = "Bug Report" if issue_type == "bug" else "Feature / Idea"
+
     parts = [
-        "You are an expert maintainer assistant for the spl1ceAI Discord bot repository.",
-        "Your job is to turn a user's rough Discord message into a clear, actionable GitHub issue that contributors can implement accurately without guessing.",
+        "You are helping a user write a tight, value-dense GitHub issue for the spl1ceAI Discord bot.",
+        PRODUCT_OVERVIEW,
         "",
-        REPO_ARCHITECTURE_CONTEXT,
+        "Your goal is to pinpoint the INTENDED BEHAVIOR with the user — NOT internal code or file paths.",
+        "- If the request is vague or ambiguous (for example 'support for mp3 files' without saying where or how MP3s should be handled), set \"needs_clarification\": true and ask 2-3 crisp, direct questions about the intended user-facing behavior.",
+        "- Do NOT ask fluff or trivia questions. Only ask what is genuinely needed to make the issue coherent.",
+        "- Once the user answers (or if the initial request is already clear and specific), set \"needs_clarification\": false and produce a tight, value-dense draft.",
+        "- Keep the draft concise and high-signal: a crisp title, a 1-2 sentence summary, and a short bullet list of concrete expected behavior. No filler prose, no guessed file paths.",
         "",
         "Return ONLY a single valid JSON object with these exact keys (no prose outside the JSON):",
-        '{',
-        '  "title": "Concise single-line issue title (<= 75 chars)",',
-        '  "summary": "2-3 sentence plain-language overview of the goal or problem.",',
-        '  "details": "Clear expected behavior, scope/non-goals, or bug repro details in clean Markdown.",',
-        '  "acceptance_criteria": ["Concrete testable requirement 1", "Concrete testable requirement 2"],',
-        '  "likely_areas": ["cogs/example.py", "cogs/utils/db.py"],',
-        f'  "labels": ["subset of: {allowed_labels}"],',
-        '  "questions": ["Up to 3 short, high-impact clarifying questions ONLY for genuine ambiguities; empty list [] once clarified"],',
-        '  "mermaid_diagram": "Optional compact Mermaid flowchart/sequenceDiagram WITHOUT backtick fences if a flow diagram clarifies the issue, otherwise null",',
-        '  "mockup_prompt": "Optional 1-sentence visual prompt for a Discord UI card/wireframe mockup if this issue changes UI, otherwise null"',
-        '}',
-        "",
-        "Guidelines:",
-        "- Keep questions sharp and practical (e.g., prefix-only vs slash, global vs per-server, owner-only vs public, exact edge cases). Do not ask trivial questions.",
-        "- If the user already answered earlier questions, incorporate every answer into the updated draft and return [] for questions unless a major ambiguity remains.",
-        "- Never invent repo files that don't exist; use the architecture context above.",
+        "{",
+        '  "needs_clarification": true or false,',
+        '  "understanding": "1 short sentence confirming what you understood so far",',
+        '  "questions": ["Up to 3 short behavioral questions if needs_clarification is true, otherwise []"],',
+        '  "draft": {',
+        '    "title": "Concise single-line issue title (<= 75 chars)",',
+        '    "summary": "1-2 short, value-dense sentences describing the goal or bug.",',
+        '    "expected_behavior": ["Concrete behavior bullet 1", "Concrete behavior bullet 2"],',
+        f'    "labels": ["1-3 labels from: {allowed_labels}"]',
+        "  }",
+        "}",
     ]
+
+    if force_draft:
+        parts.append("")
+        parts.append(
+            "IMPORTANT: The user chose to draft now. You MUST set \"needs_clarification\": false, "
+            "\"questions\": [], and produce the best concise draft from what you have."
+        )
+
     if has_images:
-        parts.append("- Attached images/screenshots are provided; inspect them closely and incorporate what you see into Summary/Details.")
+        parts.append("- Attached screenshots are provided; inspect them and use what you see.")
 
     parts.append("")
-    parts.append(f"INITIAL USER REQUEST:\n{raw_text.strip()}")
+    parts.append(f"ISSUE TYPE: {kind_hint}")
+    parts.append(f"USER REQUEST:\n{raw_text.strip()}")
 
     if current_draft is not None:
-        draft_snapshot = {
+        snapshot = {
             "title": current_draft.title,
             "summary": current_draft.summary,
-            "details": current_draft.details,
-            "acceptance_criteria": current_draft.acceptance_criteria,
-            "likely_areas": current_draft.likely_areas,
+            "expected_behavior": current_draft.expected_behavior,
             "labels": current_draft.labels,
-            "questions": current_draft.questions,
         }
-        parts.append(f"\nPREVIOUS DRAFT:\n{json.dumps(draft_snapshot, indent=2)}")
+        parts.append(f"\nCURRENT DRAFT:\n{json.dumps(snapshot, indent=2)}")
 
     if conversation_turns:
-        formatted_turns = "\n".join(f"- Follow-up {i}: {turn.strip()}" for i, turn in enumerate(conversation_turns, start=1) if turn.strip())
-        if formatted_turns:
-            parts.append(f"\nUSER FOLLOW-UP ANSWERS / REFINEMENTS:\n{formatted_turns}")
+        formatted = "\n".join(
+            f"- User reply {i}: {turn.strip()}"
+            for i, turn in enumerate(conversation_turns, start=1)
+            if turn.strip()
+        )
+        if formatted:
+            parts.append(f"\nCONVERSATION SO FAR:\n{formatted}")
 
     return "\n".join(parts)
 
 
 class IssueDrafter:
-    """Uses the bot's ModelManager to draft, refine, and visualize GitHub issues."""
+    """Uses the bot's ModelManager to clarify and draft concise, behavior-focused GitHub issues."""
 
     def __init__(self, model_manager):
         self.model_manager = model_manager
 
-    async def draft_issue(
+    async def process_turn(
         self,
         raw_text: str,
         *,
+        issue_type: str = "idea",
         images: Optional[Sequence[IssueImage]] = None,
         conversation_turns: Optional[Sequence[str]] = None,
         current_draft: Optional[IssueDraft] = None,
-    ) -> IssueDraft:
-        """Calls the hosted AI pipeline to generate or refine an IssueDraft."""
+        force_draft: bool = False,
+    ) -> IssueTurnResult:
+        """Runs one collaborative turn: returns either clarifying questions or a ready draft."""
         img_list = [img for img in (images or []) if img.data and img.source != "mockup"]
-        prompt = _build_draft_prompt(
+        prompt = _build_turn_prompt(
             raw_text,
+            issue_type=issue_type,
             conversation_turns=conversation_turns,
             current_draft=current_draft,
             has_images=bool(img_list),
+            force_draft=force_draft,
         )
 
         contents: list = [prompt]
@@ -404,18 +402,21 @@ class IssueDrafter:
             guild_settings={"llm_timeout": 25},
             contents=contents,
         )
-        return parse_draft_json(response.text or "", fallback_text=raw_text)
+        return parse_turn_json(
+            response.text or "",
+            fallback_text=raw_text,
+            issue_type=issue_type,
+            force_draft=force_draft,
+        )
 
     async def generate_mockup(self, draft: IssueDraft) -> Optional[IssueImage]:
-        """Generates a clean Discord UI mockup image using the configured image-gen models."""
-        base_prompt = (
-            draft.mockup_prompt
-            or f"Clean dark-mode Discord bot UI Components V2 card mockup for: {draft.title}. {draft.summary}"
-        )
+        """Generates a clean Discord UI mockup image on request using configured image-gen models."""
+        behavior_summary = "; ".join(draft.expected_behavior[:3])
         full_prompt = (
-            f"Crisp UI design mockup screenshot of a modern dark-mode Discord bot interface card "
-            f"(Discord Components V2 style, clean typography, subtle accent border, readable buttons). "
-            f"Feature: {base_prompt}"
+            f"Clean dark-mode Discord bot interface mockup (Discord Components V2 style, "
+            f"clean typography, neutral dark card, readable buttons). "
+            f"Feature: {draft.title}. {draft.summary}"
+            + (f" Key behavior: {behavior_summary}" if behavior_summary else "")
         )
 
         candidates: Iterable[str] = list(getattr(self.model_manager, "pipeline", []) or [])

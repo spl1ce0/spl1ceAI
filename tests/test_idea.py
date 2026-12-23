@@ -16,8 +16,9 @@ from cogs.help import HelpView, get_command_permissions
 from cogs.issues import (
     ApprovePendingIssueButton,
     IssueApprovalView,
-    IssueDraftSession,
     IssueDraftView,
+    IssueMenuView,
+    IssueStartModal,
     Issues,
     MAX_COMMUNITY_REFINEMENTS,
     RejectPendingIssueButton,
@@ -42,7 +43,8 @@ from cogs.utils.issue_drafter import (
     IssueDrafter,
     IssueImage,
     deserialize_issue_images,
-    parse_draft_json,
+    is_mockup_request,
+    parse_turn_json,
     render_github_issue_markdown,
     serialize_issue_images,
 )
@@ -136,6 +138,13 @@ def _extract_view_button_labels(view: discord.ui.LayoutView) -> list[str]:
                         if label:
                             labels.append(label)
     return labels
+
+
+def _extract_container_accent(view: discord.ui.LayoutView):
+    for item in view.children:
+        if isinstance(item, discord.ui.Container):
+            return item.accent_color
+    return None
 
 
 class TestIdeaFormatting(unittest.TestCase):
@@ -246,7 +255,7 @@ class TestGitHubIssueCreation(unittest.IsolatedAsyncioTestCase):
         issue = await create_github_issue(
             session,
             title="Leaderboard",
-            body="## Summary\nAdd leaderboard",
+            body="Add leaderboard",
             labels=["idea", "games", "idea"],
             token="ghp_test_token",
         )
@@ -347,13 +356,15 @@ class TestGitHubIssueCreation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result.uploaded), 2)
         self.assertEqual(result.failed_count, 0)
         self.assertFalse(result.missing_contents_permission)
-        self.assertTrue(result.uploaded[0].url.startswith(f"https://raw.githubusercontent.com/{IDEA_REPO}/{ISSUE_ASSETS_BRANCH}/assets/"))
+        self.assertTrue(
+            result.uploaded[0].url.startswith(
+                f"https://raw.githubusercontent.com/{IDEA_REPO}/{ISSUE_ASSETS_BRANCH}/assets/"
+            )
+        )
         self.assertTrue(result.uploaded[1].url.endswith("-second.png"))
 
-        # Verify orphan commit had no parents
         commit_call = [c for c in session.calls if c[1].endswith("/git/commits")][0]
         self.assertEqual(commit_call[2]["json"]["parents"], [])
-        # Second upload used PUT /contents/
         put_calls = [c for c in session.calls if c[0] == "PUT"]
         self.assertEqual(len(put_calls), 1)
         self.assertEqual(put_calls[0][2]["json"]["branch"], ISSUE_ASSETS_BRANCH)
@@ -376,45 +387,66 @@ class TestGitHubIssueCreation(unittest.IsolatedAsyncioTestCase):
 
 
 class TestIssueDrafter(unittest.IsolatedAsyncioTestCase):
-    def test_parse_draft_json_strips_fences_filters_labels_and_validates_mermaid(self):
+    def test_parse_turn_json_clarifying_and_force_draft(self):
         raw_llm = """```json
         {
-          "title": "Add Blackjack Leaderboard Command",
-          "summary": "Show top 10 Blackjack winners.",
-          "details": "Toggle global vs server rankings.",
-          "acceptance_criteria": ["Global and per-server toggle", "Top 10 players"],
-          "likely_areas": ["cogs/games/cog.py", "cogs/utils/db.py"],
-          "labels": ["enhancement", "games", "nonexistent_label", "community"],
-          "questions": ["Rank by net profit or total won?", "Standalone command?"],
-          "mermaid_diagram": "```mermaid\\nflowchart LR\\nA[Command] --> B[Card]\\n```",
-          "mockup_prompt": "Dark Discord leaderboard card"
+          "needs_clarification": true,
+          "understanding": "Got it — you want MP3 file support.",
+          "questions": [
+            "Where should MP3s work — AI chat attachments or a command?",
+            "Should the bot transcribe/understand the audio?"
+          ],
+          "draft": {
+            "title": "Add MP3 audio support",
+            "summary": "Allow users to attach MP3 audio files.",
+            "expected_behavior": ["Accept .mp3 attachments"],
+            "labels": ["enhancement", "ai", "nonexistent_label", "community"]
+          }
         }
         ```"""
-        draft = parse_draft_json(raw_llm, fallback_text="add blackjack leaderboard")
+        clarify = parse_turn_json(raw_llm, fallback_text="support for mp3 files")
+        self.assertTrue(clarify.needs_clarification)
+        self.assertEqual(len(clarify.questions), 2)
+        self.assertEqual(clarify.draft.labels, ["idea", "enhancement", "ai"])
 
-        self.assertEqual(draft.title, "Add Blackjack Leaderboard Command")
-        self.assertEqual(draft.labels, ["idea", "enhancement", "games"])
-        self.assertEqual(len(draft.questions), 2)
-        self.assertEqual(draft.mermaid_diagram, "flowchart LR\nA[Command] --> B[Card]")
-        self.assertTrue(draft.include_mermaid)
-        self.assertEqual(draft.mockup_prompt, "Dark Discord leaderboard card")
+        forced = parse_turn_json(raw_llm, fallback_text="support for mp3 files", force_draft=True)
+        self.assertFalse(forced.needs_clarification)
+        self.assertEqual(forced.questions, [])
 
-    def test_parse_draft_json_falls_back_cleanly_on_non_json(self):
-        draft = parse_draft_json("Just a plain sentence", fallback_text="Fix broken quote font")
-        self.assertEqual(draft.title, "Fix broken quote font")
-        self.assertEqual(draft.summary, "Just a plain sentence")
-        self.assertEqual(draft.labels, [IDEA_LABEL])
+    def test_parse_turn_json_bug_type_ensures_bug_label(self):
+        raw_llm = json.dumps(
+            {
+                "needs_clarification": False,
+                "understanding": "",
+                "questions": [],
+                "draft": {
+                    "title": "Quote card clips long text",
+                    "summary": "Long quotes get cut off at the bottom.",
+                    "expected_behavior": ["Wrap text cleanly without clipping"],
+                    "labels": ["ui"],
+                },
+            }
+        )
+        result = parse_turn_json(raw_llm, fallback_text="quote clips", issue_type="bug")
+        self.assertIn("bug", result.draft.labels)
+        self.assertEqual(result.draft.issue_type, "bug")
 
-    def test_render_github_issue_markdown_owner_and_community(self):
+    def test_parse_turn_json_falls_back_cleanly_on_non_json(self):
+        result = parse_turn_json("Just a plain sentence", fallback_text="Fix broken quote font")
+        self.assertFalse(result.needs_clarification)
+        self.assertEqual(result.draft.title, "Fix broken quote font")
+        self.assertEqual(result.draft.summary, "Just a plain sentence")
+        self.assertEqual(result.draft.labels, [IDEA_LABEL])
+
+    def test_render_github_issue_markdown_is_value_dense(self):
         draft = IssueDraft(
-            title="Add Leaderboard",
-            summary="Show top players.",
-            details="Supports Global and Server views.",
-            acceptance_criteria=["Show top 10", "Toggle sort order"],
-            likely_areas=["cogs/games/cog.py"],
-            labels=["idea", "games"],
-            mermaid_diagram="flowchart LR\nA --> B",
-            include_mermaid=True,
+            title="Support MP3 audio attachments in AI chat",
+            summary="Allow users to attach MP3 files when chatting with the AI so it can listen and respond.",
+            expected_behavior=[
+                "Accept `.mp3` attachments alongside text prompts",
+                "Show a clear error if the file exceeds size limits",
+            ],
+            labels=["idea", "ai"],
         )
         assets = [
             UploadedAsset(
@@ -431,9 +463,10 @@ class TestIssueDrafter(unittest.IsolatedAsyncioTestCase):
             is_owner=True,
             uploaded_assets=assets,
         )
-        self.assertIn("## Summary", owner_md)
-        self.assertIn("- [ ] Show top 10", owner_md)
-        self.assertIn("```mermaid\nflowchart LR\nA --> B\n```", owner_md)
+        self.assertIn("Allow users to attach MP3 files", owner_md)
+        self.assertIn("## Expected Behavior", owner_md)
+        self.assertIn("- Accept `.mp3` attachments alongside text prompts", owner_md)
+        self.assertNotIn("## Likely Area", owner_md)
         self.assertIn("![Mockup](https://raw.githubusercontent.com/", owner_md)
         self.assertIn("_Filed from Discord via `!issue`_", owner_md)
 
@@ -443,12 +476,15 @@ class TestIssueDrafter(unittest.IsolatedAsyncioTestCase):
             requester_name="Alex",
             guild_name="Test Server",
             is_owner=False,
-            include_mermaid=False,
         )
-        self.assertNotIn("```mermaid", community_md)
         self.assertIn("Alex", community_md)
         self.assertIn("Test Server", community_md)
         self.assertIn("approved by owner", community_md)
+
+    def test_is_mockup_request_detection(self):
+        self.assertTrue(is_mockup_request("can you generate a mockup for this?"))
+        self.assertTrue(is_mockup_request("add a visual wireframe"))
+        self.assertFalse(is_mockup_request("it should work in AI chat for premium servers"))
 
     def test_serialize_and_deserialize_issue_images_roundtrip(self):
         imgs = [
@@ -467,15 +503,15 @@ class TestIssueDrafter(unittest.IsolatedAsyncioTestCase):
             return_value=MagicMock(
                 text=json.dumps(
                     {
-                        "title": "Fix quote card padding",
-                        "summary": "Increase bottom margin on quote cards.",
-                        "details": "Text clips on long quotes.",
-                        "acceptance_criteria": ["No text clipping"],
-                        "likely_areas": ["cogs/utils/quote_card.py"],
-                        "labels": ["bug", "ui"],
+                        "needs_clarification": False,
+                        "understanding": "Fixing quote card bottom margin.",
                         "questions": [],
-                        "mermaid_diagram": None,
-                        "mockup_prompt": "Quote card with padded footer",
+                        "draft": {
+                            "title": "Fix quote card padding",
+                            "summary": "Increase bottom margin so long quotes never clip.",
+                            "expected_behavior": ["No text clipping on multi-line quotes"],
+                            "labels": ["bug", "ui"],
+                        },
                     }
                 )
             )
@@ -487,16 +523,17 @@ class TestIssueDrafter(unittest.IsolatedAsyncioTestCase):
 
         drafter = IssueDrafter(mock_manager)
         screenshot = IssueImage(filename="clip.png", mime_type="image/png", data=b"\x89PNGclip")
-        draft = await drafter.draft_issue("quote text gets clipped", images=[screenshot])
+        result = await drafter.process_turn("quote text gets clipped", issue_type="bug", images=[screenshot])
 
-        self.assertEqual(draft.title, "Fix quote card padding")
-        self.assertEqual(draft.labels, ["bug", "ui"])
+        self.assertFalse(result.needs_clarification)
+        self.assertEqual(result.draft.title, "Fix quote card padding")
+        self.assertEqual(result.draft.labels, ["bug", "ui"])
         passed_contents = mock_manager.execute.call_args.kwargs["contents"]
         self.assertEqual(len(passed_contents), 2)
         self.assertEqual(passed_contents[1]["mime_type"], "image/png")
         self.assertEqual(passed_contents[1]["data"], b"\x89PNGclip")
 
-        mockup = await drafter.generate_mockup(draft)
+        mockup = await drafter.generate_mockup(result.draft)
         self.assertIsNotNone(mockup)
         self.assertEqual(mockup.source, "mockup")
         self.assertEqual(mockup.data, b"\x89PNGmockup")
@@ -571,62 +608,111 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIs(found_cmd, cog.idea)
         self.assertEqual(category, "tools")
 
-    async def test_owner_blank_text_gets_warning(self):
-        session = FakeSession()
-        bot, ctx, _ = self._make_bot_and_ctx(is_owner=True, web_client=session)
+    async def test_bare_issue_opens_neutral_starter_menu_and_modal(self):
+        clarify_json = json.dumps(
+            {
+                "needs_clarification": True,
+                "understanding": "Got it — you want MP3 file support.",
+                "questions": ["Should MP3s work in AI chat or a separate command?"],
+                "draft": {
+                    "title": "Add MP3 support",
+                    "summary": "Support MP3 files.",
+                    "expected_behavior": [],
+                    "labels": ["idea"],
+                },
+            }
+        )
+        model_manager = MagicMock()
+        model_manager.execute = AsyncMock(return_value=MagicMock(text=clarify_json))
+
+        bot, ctx, sent_msg = self._make_bot_and_ctx(is_owner=True, model_manager=model_manager)
         cog = Issues(bot)
 
-        await cog.idea.callback(cog, ctx, text="   \n\t  ")
-
+        # Bare !issue opens minimal neutral menu
+        await cog.idea.callback(cog, ctx, text=None)
         ctx.reply.assert_awaited_once()
-        self.assertEqual(session.calls, [])
+        menu_view = ctx.reply.call_args.kwargs["view"]
+        self.assertIsInstance(menu_view, IssueMenuView)
+        self.assertIsNone(_extract_container_accent(menu_view))
+        self.assertEqual(_extract_view_button_labels(menu_view), ["Feature / Idea", "Bug Report", "Cancel"])
 
-    async def test_owner_interactive_draft_refine_mockup_and_post(self):
+        # Clicking Feature / Idea sends modal
+        btn_inter = MagicMock()
+        btn_inter.user = ctx.author
+        btn_inter.response = MagicMock(send_modal=AsyncMock())
+        await menu_view._on_feature(btn_inter)
+        btn_inter.response.send_modal.assert_awaited_once()
+        modal = btn_inter.response.send_modal.call_args.args[0]
+        self.assertIsInstance(modal, IssueStartModal)
+
+        # Submitting modal moves to Stage 2 (Quick Questions, neutral card, only Draft Now + Cancel)
+        modal_inter = MagicMock()
+        modal_inter.user = ctx.author
+        modal_inter.response = MagicMock(defer=AsyncMock())
+        modal_inter.followup = MagicMock(send=AsyncMock())
+        await cog._start_session_from_menu(
+            modal_inter,
+            menu_view=menu_view,
+            issue_type="idea",
+            raw_text="support for mp3 files",
+        )
+        sent_msg.edit.assert_awaited_once()
+        clarify_view = sent_msg.edit.call_args.kwargs["view"]
+        self.assertIsInstance(clarify_view, IssueDraftView)
+        self.assertEqual(clarify_view.session.stage, "clarifying")
+        self.assertIsNone(_extract_container_accent(clarify_view))
+        self.assertEqual(_extract_view_button_labels(clarify_view), ["Draft Now", "Cancel"])
+        self.assertIn("Quick Questions", _extract_view_text(clarify_view))
+
+    async def test_owner_clarify_then_draft_mockup_reply_and_post(self):
         issue_url = f"https://github.com/{IDEA_REPO}/issues/99"
         gh_session = FakeSession(
             get_responses=[
                 FakeResponse(200, {"ref": f"refs/heads/{ISSUE_ASSETS_BRANCH}"}),
                 FakeResponse(200, {"name": "idea"}),
-                FakeResponse(200, {"name": "games"}),
+                FakeResponse(200, {"name": "ai"}),
             ],
             put_responses=[
                 FakeResponse(201, {"content": {"path": "assets/s.png"}}),
                 FakeResponse(201, {"content": {"path": "assets/m.png"}}),
             ],
             post_responses=[
-                FakeResponse(201, {"number": 99, "title": "Add Blackjack Leaderboard", "html_url": issue_url}),
+                FakeResponse(201, {"number": 99, "title": "Support MP3 files in AI chat", "html_url": issue_url}),
             ],
         )
 
-        initial_draft_json = json.dumps(
+        turn1_clarify = json.dumps(
             {
-                "title": "Add Blackjack Leaderboard",
-                "summary": "Show top Blackjack winners.",
-                "details": "Display top winners.",
-                "acceptance_criteria": ["Show top 10"],
-                "likely_areas": ["cogs/games/cog.py"],
-                "labels": ["idea", "games"],
-                "questions": ["Global or per-server?"],
-                "mermaid_diagram": "flowchart LR\nA --> B",
-                "mockup_prompt": "Discord leaderboard card",
+                "needs_clarification": True,
+                "understanding": "Got it — you want MP3 support.",
+                "questions": ["Where should MP3s be supported?", "Should AI transcribe/listen to them?"],
+                "draft": {
+                    "title": "Support MP3 files",
+                    "summary": "Add MP3 support.",
+                    "expected_behavior": [],
+                    "labels": ["idea"],
+                },
             }
         )
-        refined_draft_json = json.dumps(
+        turn2_ready = json.dumps(
             {
-                "title": "Add Blackjack Leaderboard",
-                "summary": "Show top 10 Blackjack winners globally and per-server.",
-                "details": "Toggle Global vs Server.",
-                "acceptance_criteria": ["Show top 10", "Global and server toggle"],
-                "likely_areas": ["cogs/games/cog.py", "cogs/utils/db.py"],
-                "labels": ["idea", "games"],
+                "needs_clarification": False,
+                "understanding": "MP3 attachments for AI chat.",
                 "questions": [],
-                "mermaid_diagram": "flowchart LR\nA --> B",
-                "mockup_prompt": "Discord leaderboard card",
+                "draft": {
+                    "title": "Support MP3 files in AI chat",
+                    "summary": "Let users attach MP3 audio files to AI prompts so the bot can listen and reply.",
+                    "expected_behavior": [
+                        "Accept .mp3 attachments in /ask and chatbot channels",
+                        "Reject files over the attachment size limit with a clear message",
+                    ],
+                    "labels": ["idea", "ai"],
+                },
             }
         )
         model_manager = MagicMock()
         model_manager.execute = AsyncMock(
-            side_effect=[MagicMock(text=initial_draft_json), MagicMock(text=refined_draft_json)]
+            side_effect=[MagicMock(text=turn1_clarify), MagicMock(text=turn2_ready)]
         )
         fake_model = MagicMock()
         fake_model._generate_image = AsyncMock(return_value=(b"\x89PNGmockup", "ai_mockup.png"))
@@ -634,7 +720,7 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         model_manager.models = {"gemini-3.8-flash": fake_model}
 
         att = MagicMock()
-        att.filename = "bug.png"
+        att.filename = "audio_example.png"
         att.content_type = "image/png"
         att.size = 128
         att.read = AsyncMock(return_value=b"\x89PNGscreenshot")
@@ -647,42 +733,45 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         )
         cog = Issues(bot)
 
-        # 1. Start draft
-        await cog.idea.callback(cog, ctx, text="add blackjack leaderboard")
-        ctx.reply.assert_awaited_once()
-        draft_view = ctx.reply.call_args.kwargs["view"]
-        self.assertIsInstance(draft_view, IssueDraftView)
-        labels = _extract_view_button_labels(draft_view)
-        self.assertIn("Post Issue", labels)
-        self.assertIn("Post As-Is", labels)
-        self.assertIn("Generate Mockup", labels)
-        self.assertIn("Hide Diagram", labels)
-        self.assertIn("Cancel", labels)
+        # 1. Start with vague request -> Stage 2 Clarifying card (minimal buttons)
+        await cog.idea.callback(cog, ctx, text="support for mp3 files")
+        clarify_view = ctx.reply.call_args.kwargs["view"]
+        self.assertEqual(clarify_view.session.stage, "clarifying")
+        self.assertEqual(_extract_view_button_labels(clarify_view), ["Draft Now", "Cancel"])
 
-        # 2. Reply to refine draft
+        # 2. Reply answering questions -> automatically transitions to Stage 3 Final Draft
         reply_msg = MagicMock()
         reply_msg.author = ctx.author
         reply_msg.author.bot = False
         reply_msg.channel = ctx.channel
-        reply_msg.content = "Global and per-server toggle"
+        reply_msg.content = "In AI chat and /ask so Gemini can listen to voice notes/mp3s"
         reply_msg.attachments = []
         reply_msg.reference = MagicMock(message_id=sent_msg.id)
         reply_msg.add_reaction = AsyncMock()
         reply_msg.remove_reaction = AsyncMock()
 
         await cog.on_draft_reply(reply_msg)
-        sent_msg.edit.assert_awaited_once()
-        self.assertEqual(draft_view.session.refinement_count, 1)
-        self.assertEqual(draft_view.session.draft.questions, [])
+        self.assertEqual(clarify_view.session.stage, "draft")
+        draft_view = sent_msg.edit.call_args.kwargs["view"]
+        self.assertIsNone(_extract_container_accent(draft_view))
+        self.assertEqual(_extract_view_button_labels(draft_view), ["Post Issue", "Cancel"])
+        self.assertIn("Expected Behavior", _extract_view_text(draft_view))
 
-        # 3. Generate AI mockup
-        mockup_interaction = MagicMock()
-        mockup_interaction.user = ctx.author
-        mockup_interaction.response = MagicMock(defer=AsyncMock())
-        mockup_interaction.edit_original_response = AsyncMock()
-        await draft_view._on_toggle_mockup(mockup_interaction)
+        # 3. Explicitly ask for a mockup via reply -> generates mockup & adds Remove Mockup button
+        mockup_reply = MagicMock()
+        mockup_reply.author = ctx.author
+        mockup_reply.author.bot = False
+        mockup_reply.channel = ctx.channel
+        mockup_reply.content = "generate a mockup for this"
+        mockup_reply.attachments = []
+        mockup_reply.reference = MagicMock(message_id=sent_msg.id)
+        mockup_reply.add_reaction = AsyncMock()
+        mockup_reply.remove_reaction = AsyncMock()
+
+        await cog.on_draft_reply(mockup_reply)
         self.assertTrue(draft_view.session.has_mockup)
-        self.assertEqual(len(draft_view.session.images), 2)
+        updated_view = sent_msg.edit.call_args.kwargs["view"]
+        self.assertEqual(_extract_view_button_labels(updated_view), ["Post Issue", "Remove Mockup", "Cancel"])
 
         # 4. Post issue to GitHub
         submit_interaction = MagicMock()
@@ -690,22 +779,20 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         submit_interaction.response = MagicMock(defer=AsyncMock())
         submit_interaction.edit_original_response = AsyncMock()
         with patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test_token"}):
-            await draft_view._on_submit(submit_interaction)
+            await updated_view._on_submit(submit_interaction)
 
-        submit_interaction.edit_original_response.assert_awaited_once()
         done_view = submit_interaction.edit_original_response.call_args.kwargs["view"]
         self.assertIsInstance(done_view, NotificationCardView)
         self.assertIn(issue_url, _extract_view_text(done_view))
         self.assertNotIn(sent_msg.id, cog._active_drafts)
 
-        # Verify GitHub issue body includes both uploaded images and Mermaid block
         post_issue_call = [c for c in gh_session.calls if c[0] == "POST" and c[1].endswith("/issues")][0]
         posted_body = post_issue_call[2]["json"]["body"]
+        self.assertIn("## Expected Behavior", posted_body)
         self.assertIn("## Visuals & Attachments", posted_body)
-        self.assertIn("```mermaid", posted_body)
-        self.assertIn("https://raw.githubusercontent.com/", posted_body)
+        self.assertNotIn("## Likely Area", posted_body)
 
-    async def test_owner_post_as_is_and_ai_outage_fallback(self):
+    async def test_owner_ai_outage_falls_back_to_raw_draft(self):
         issue_url = f"https://github.com/{IDEA_REPO}/issues/101"
         gh_session = FakeSession(
             get_responses=[FakeResponse(200, {"name": IDEA_LABEL})],
@@ -721,9 +808,9 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         )
         cog = Issues(bot)
 
-        # AI failure gracefully falls back to raw draft for owner
         await cog.idea.callback(cog, ctx, text="Raw quick note")
         draft_view = ctx.reply.call_args.kwargs["view"]
+        self.assertEqual(draft_view.session.stage, "draft")
         self.assertFalse(draft_view.session.draft.ai_generated)
         self.assertIn("temporarily unavailable", draft_view.session.status_notice)
 
@@ -732,7 +819,7 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         interaction.response = MagicMock(defer=AsyncMock())
         interaction.edit_original_response = AsyncMock()
         with patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test_token"}):
-            await draft_view._on_post_raw(interaction)
+            await draft_view._on_submit(interaction)
 
         done_view = interaction.edit_original_response.call_args.kwargs["view"]
         self.assertIsInstance(done_view, NotificationCardView)
@@ -754,15 +841,15 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
 
         draft_json = json.dumps(
             {
-                "title": "Community Feature",
-                "summary": "Community requested feature.",
-                "details": "Helpful details.",
-                "acceptance_criteria": ["Works well"],
-                "likely_areas": ["cogs/tools.py"],
-                "labels": ["idea"],
-                "questions": ["Any preference?"],
-                "mermaid_diagram": None,
-                "mockup_prompt": None,
+                "needs_clarification": False,
+                "understanding": "Clear community feature.",
+                "questions": [],
+                "draft": {
+                    "title": "Community Feature",
+                    "summary": "Add a small utility command.",
+                    "expected_behavior": ["Returns a clean response"],
+                    "labels": ["idea"],
+                },
             }
         )
         model_manager = MagicMock()
@@ -792,12 +879,10 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
 
         cog = Issues(bot)
 
-        # 1. Community user starts draft (no Post As-Is button!)
+        # 1. Community user gets ready draft with clean minimal buttons
         await cog.idea.callback(cog, ctx, text="add a cool tool")
         draft_view = ctx.reply.call_args.kwargs["view"]
-        btn_labels = _extract_view_button_labels(draft_view)
-        self.assertIn("Submit for Review", btn_labels)
-        self.assertNotIn("Post As-Is", btn_labels)
+        self.assertEqual(_extract_view_button_labels(draft_view), ["Submit for Review", "Cancel"])
 
         # 2. Immediate second command hits per-user cooldown
         with self.assertRaises(commands.CommandOnCooldown):
@@ -829,6 +914,7 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         approval_view = owner_user.send.call_args.kwargs["view"]
         self.assertIsInstance(approval_view, IssueApprovalView)
         self.assertTrue(approval_view.is_persistent())
+        self.assertIsNone(_extract_container_accent(approval_view))
 
         pending_rows = await self.db_manager.list_pending_issues(status="pending")
         self.assertEqual(len(pending_rows), 1)
@@ -901,7 +987,7 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         ctx = MagicMock()
         ctx.command = MagicMock(spec=["qualified_name", "signature"])
         ctx.command.qualified_name = "idea"
-        ctx.command.signature = "<text>"
+        ctx.command.signature = "[text]"
         ctx.cog = MagicMock()
         ctx.cog.qualified_name = "Dev"
         ctx.prefix = "!"
