@@ -205,6 +205,15 @@ def _format_draft_preview(draft: IssueDraft) -> str:
     return _truncate("\n".join(lines), _PREVIEW_TEXT_CAP)
 
 
+def _build_loading_view(title: str, subtitle: str) -> ui.LayoutView:
+    """Builds a clean neutral Components V2 loading card while the AI is thinking."""
+    view = ui.LayoutView(timeout=None)
+    container = ui.Container()
+    container.add_item(ui.TextDisplay(f"### ⏳ {title}\n-# {subtitle}"))
+    view.add_item(container)
+    return view
+
+
 @dataclass
 class IssueDraftSession:
     """Holds live state for a collaborative Discord issue-drafting session."""
@@ -597,6 +606,16 @@ class IssueDraftView(ui.LayoutView):
         self.session.busy = True
         await interaction.response.defer()
         try:
+            await interaction.edit_original_response(
+                view=_build_loading_view(
+                    "Drafting your issue…",
+                    "Putting together a concise draft from your notes.",
+                ),
+                attachments=[],
+            )
+        except Exception:
+            pass
+        try:
             drafter = self.cog._get_drafter()
             result = await drafter.process_turn(
                 self.session.raw_text,
@@ -816,6 +835,21 @@ class Issues(commands.Cog):
         if session.message is not None:
             self._active_drafts.pop(session.message.id, None)
 
+    def is_active_draft_reply(self, message: discord.Message) -> bool:
+        """Returns True when a Discord message is a reply targeted at an active issue draft."""
+        ref = getattr(message, "reference", None)
+        ref_id = getattr(ref, "message_id", None) if ref is not None else None
+        if not ref_id:
+            return False
+        session = self._active_drafts.get(ref_id)
+        if session is None or session.closed:
+            return False
+        if getattr(message.author, "id", None) != session.author_id:
+            return False
+        if getattr(message.channel, "id", None) != session.channel_id:
+            return False
+        return True
+
     def _check_community_cooldown(self, user_id: int) -> Optional[float]:
         now = time.monotonic()
         expires_at = self._user_cooldowns.get(user_id, 0.0)
@@ -972,6 +1006,19 @@ class Issues(commands.Cog):
             if menu_view.reply_context
             else raw_text
         )
+
+        # Give immediate visible feedback while the AI reviews the request
+        if menu_view.message is not None:
+            try:
+                await menu_view.message.edit(
+                    view=_build_loading_view(
+                        "Thinking…",
+                        "Reviewing your request to see if anything needs clarifying before drafting.",
+                    )
+                )
+            except Exception:
+                pass
+
         try:
             result, status_notice = await self._run_initial_turn(
                 raw_input=raw_input,
@@ -985,7 +1032,13 @@ class Issues(commands.Cog):
             from cogs.errors import build_ai_busy_card
 
             logger.warning("AI failed when starting issue from modal: %s", exc)
-            await interaction.followup.send(view=build_ai_busy_card(), ephemeral=True)
+            if menu_view.message is not None:
+                try:
+                    await menu_view.message.edit(view=build_ai_busy_card())
+                except Exception:
+                    await interaction.followup.send(view=build_ai_busy_card(), ephemeral=True)
+            else:
+                await interaction.followup.send(view=build_ai_busy_card(), ephemeral=True)
             return
 
         session = IssueDraftSession(

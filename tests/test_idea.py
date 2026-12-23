@@ -645,7 +645,7 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         modal = btn_inter.response.send_modal.call_args.args[0]
         self.assertIsInstance(modal, IssueStartModal)
 
-        # Submitting modal moves to Stage 2 (Quick Questions, neutral card, only Draft Now + Cancel)
+        # Submitting modal shows immediate Thinking card, then transitions to Stage 2 (Quick Questions)
         modal_inter = MagicMock()
         modal_inter.user = ctx.author
         modal_inter.response = MagicMock(defer=AsyncMock())
@@ -656,13 +656,64 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
             issue_type="idea",
             raw_text="support for mp3 files",
         )
-        sent_msg.edit.assert_awaited_once()
-        clarify_view = sent_msg.edit.call_args.kwargs["view"]
+        self.assertEqual(sent_msg.edit.await_count, 2)
+        loading_view = sent_msg.edit.call_args_list[0].kwargs["view"]
+        self.assertIn("Thinking", _extract_view_text(loading_view))
+        self.assertIsNone(_extract_container_accent(loading_view))
+
+        clarify_view = sent_msg.edit.call_args_list[1].kwargs["view"]
         self.assertIsInstance(clarify_view, IssueDraftView)
         self.assertEqual(clarify_view.session.stage, "clarifying")
         self.assertIsNone(_extract_container_accent(clarify_view))
         self.assertEqual(_extract_view_button_labels(clarify_view), ["Draft Now", "Cancel"])
         self.assertIn("Quick Questions", _extract_view_text(clarify_view))
+
+    async def test_ai_chatbot_ignores_replies_to_active_issue_draft(self):
+        from cogs.ai.cog import AI
+
+        turn1_clarify = json.dumps(
+            {
+                "needs_clarification": True,
+                "understanding": "MP3 support.",
+                "questions": ["Where should MP3s work?"],
+                "draft": {
+                    "title": "Support MP3",
+                    "summary": "Support MP3.",
+                    "expected_behavior": [],
+                    "labels": ["idea"],
+                },
+            }
+        )
+        model_manager = MagicMock()
+        model_manager.execute = AsyncMock(return_value=MagicMock(text=turn1_clarify))
+
+        bot, ctx, sent_msg = self._make_bot_and_ctx(is_owner=True, model_manager=model_manager)
+        issues_cog = Issues(bot)
+        bot.blacklist_cache = set()
+        bot.get_cog = MagicMock(
+            side_effect=lambda name: issues_cog if name == "Issues" else MagicMock(model_manager=model_manager)
+        )
+
+        await issues_cog.idea.callback(issues_cog, ctx, text="support for mp3 files")
+
+        reply_msg = MagicMock()
+        reply_msg.author = ctx.author
+        reply_msg.author.bot = False
+        reply_msg.type = discord.MessageType.reply
+        reply_msg.is_system = MagicMock(return_value=False)
+        reply_msg.content = "In AI chat"
+        reply_msg.attachments = []
+        reply_msg.channel = ctx.channel
+        reply_msg.guild = ctx.guild
+        reply_msg.reference = MagicMock(message_id=sent_msg.id)
+
+        self.assertTrue(issues_cog.is_active_draft_reply(reply_msg))
+
+        ai_cog = object.__new__(AI)
+        ai_cog.bot = bot
+        ai_cog._parse_message_triggers = AsyncMock(return_value=(True, False, True))
+        await ai_cog.on_message(reply_msg)
+        ai_cog._parse_message_triggers.assert_not_awaited()
 
     async def test_owner_clarify_then_draft_mockup_reply_and_post(self):
         issue_url = f"https://github.com/{IDEA_REPO}/issues/99"
