@@ -62,6 +62,11 @@ class IssueTurnResult:
     understanding: str
     questions: list[str]
     draft: IssueDraft
+    input_tokens: int = 0
+    output_tokens: int = 0
+    model_name: str = ""
+    provider: str = ""
+    estimated_cost: float = 0.0
 
 
 def is_mockup_request(text: str) -> bool:
@@ -382,6 +387,7 @@ class IssueDrafter:
         conversation_turns: Optional[Sequence[str]] = None,
         current_draft: Optional[IssueDraft] = None,
         force_draft: bool = False,
+        guild_settings: Optional[dict] = None,
     ) -> IssueTurnResult:
         """Runs one collaborative turn: returns either clarifying questions or a ready draft."""
         img_list = [img for img in (images or []) if img.data and img.source != "mockup"]
@@ -398,16 +404,29 @@ class IssueDrafter:
         for img in img_list[:MAX_ISSUE_IMAGES]:
             contents.append({"mime_type": img.mime_type, "data": img.data})
 
+        # Preserve guild BYOK/tier settings while stripping server custom_prompt so JSON output stays valid
+        effective_settings = dict(guild_settings or {})
+        effective_settings["custom_prompt"] = None
+        effective_settings["llm_timeout"] = max(25, int(effective_settings.get("llm_timeout") or 25))
+
         response = await self.model_manager.execute(
-            guild_settings={"llm_timeout": 25},
+            guild_settings=effective_settings,
             contents=contents,
         )
-        return parse_turn_json(
+        result = parse_turn_json(
             response.text or "",
             fallback_text=raw_text,
             issue_type=issue_type,
             force_draft=force_draft,
         )
+        usage_meta = getattr(response, "usage_metadata", None)
+        if usage_meta is not None:
+            result.input_tokens = int(getattr(usage_meta, "prompt_token_count", 0) or 0)
+            result.output_tokens = int(getattr(usage_meta, "candidates_token_count", 0) or 0)
+        result.model_name = str(getattr(response, "model_name", "") or "")
+        result.provider = str(getattr(response, "provider", "") or "")
+        result.estimated_cost = float(getattr(response, "estimated_cost", 0.0) or 0.0)
+        return result
 
     async def generate_mockup(self, draft: IssueDraft) -> Optional[IssueImage]:
         """Generates a clean Discord UI mockup image on request using configured image-gen models."""

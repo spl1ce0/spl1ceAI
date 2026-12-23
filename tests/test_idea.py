@@ -25,7 +25,7 @@ from cogs.issues import (
 )
 from cogs.utils.cards import NotificationCardView
 from cogs.utils.db import DatabaseManager
-from cogs.utils.exceptions import AIServiceUnavailableError, GitHubAPIError, GitHubConfigError
+from cogs.utils.exceptions import AIQuotaReachedError, AIServiceUnavailableError, GitHubAPIError, GitHubConfigError
 from cogs.utils.github import (
     GITHUB_API_BASE,
     IDEA_LABEL,
@@ -564,6 +564,7 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         bot.is_owner = AsyncMock(return_value=is_owner)
         bot.web_client = web_client or FakeSession()
         bot.db_manager = self.db_manager
+        bot.settings_cache = {}
         bot.user = MagicMock(id=999000)
         bot.tree = MagicMock()
 
@@ -714,6 +715,82 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         ai_cog._parse_message_triggers = AsyncMock(return_value=(True, False, True))
         await ai_cog.on_message(reply_msg)
         ai_cog._parse_message_triggers.assert_not_awaited()
+
+    async def test_issue_drafting_and_mockups_count_toward_guild_ai_quota(self):
+        from cogs.ai.ai import AIUsage
+        from cogs.utils.constants import DefaultSettings
+
+        draft_json = json.dumps(
+            {
+                "needs_clarification": False,
+                "understanding": "Clear request.",
+                "questions": [],
+                "draft": {
+                    "title": "Add polls",
+                    "summary": "Add polls command.",
+                    "expected_behavior": ["Create polls"],
+                    "labels": ["idea"],
+                },
+            }
+        )
+        fake_response = MagicMock(
+            text=draft_json,
+            usage_metadata=AIUsage(prompt_tokens=600, completion_tokens=250),
+            model_name="gemini-3.8-flash",
+            provider="gemini",
+            estimated_cost=0.0002,
+        )
+        model_manager = MagicMock()
+        model_manager.execute = AsyncMock(return_value=fake_response)
+        fake_model = MagicMock()
+        fake_model._generate_image = AsyncMock(return_value=(b"\x89PNGmock", "ai_mockup.png"))
+        model_manager.pipeline = ["gemini-3.8-flash"]
+        model_manager.models = {"gemini-3.8-flash": fake_model}
+
+        bot, ctx, sent_msg = self._make_bot_and_ctx(is_owner=True, model_manager=model_manager)
+        cog = Issues(bot)
+
+        # 1. Drafting records input + output tokens against guild_weekly_usage
+        await cog.idea.callback(cog, ctx, text="add polls command")
+        usage = await self.db_manager.get_guild_weekly_ai_usage(ctx.guild.id)
+        self.assertEqual(usage["input_tokens"], 600)
+        self.assertEqual(usage["output_tokens"], 250)
+        self.assertEqual(usage["total_tokens"], 850)
+        self.assertEqual(usage["image_count"], 0)
+
+        # 2. On-demand mockup records image_count against guild_weekly_usage
+        mockup_reply = MagicMock()
+        mockup_reply.author = ctx.author
+        mockup_reply.author.bot = False
+        mockup_reply.channel = ctx.channel
+        mockup_reply.content = "generate a mockup"
+        mockup_reply.attachments = []
+        mockup_reply.reference = MagicMock(message_id=sent_msg.id)
+        mockup_reply.add_reaction = AsyncMock()
+        mockup_reply.remove_reaction = AsyncMock()
+        mockup_reply.reply = AsyncMock()
+        await cog.on_draft_reply(mockup_reply)
+
+        usage_after_img = await self.db_manager.get_guild_weekly_ai_usage(ctx.guild.id)
+        self.assertEqual(usage_after_img["image_count"], 1)
+
+        # 3. Second mockup on Free plan is blocked by image quota
+        fake_model._generate_image.reset_mock()
+        await cog.on_draft_reply(mockup_reply)
+        fake_model._generate_image.assert_not_awaited()
+        mockup_reply.reply.assert_awaited_once()
+
+        # 4. Exhausting Free weekly token quota blocks new !issue requests before calling AI
+        await self.db_manager.record_guild_ai_usage(
+            ctx.guild.id,
+            DefaultSettings.FREE_WEEKLY_TOKEN_LIMIT,
+            0,
+            is_image=False,
+        )
+        model_manager.execute.reset_mock()
+        with self.assertRaises(AIQuotaReachedError):
+            await cog.idea.callback(cog, ctx, text="another idea")
+        model_manager.execute.assert_not_awaited()
 
     async def test_owner_clarify_then_draft_mockup_reply_and_post(self):
         issue_url = f"https://github.com/{IDEA_REPO}/issues/99"

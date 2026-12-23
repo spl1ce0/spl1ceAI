@@ -19,7 +19,7 @@ from cogs.utils.cards import (
     build_warning_card,
 )
 from cogs.utils.constants import Emojis
-from cogs.utils.exceptions import AIError, GitHubError
+from cogs.utils.exceptions import AIError, AIQuotaReachedError, GitHubError
 from cogs.utils.github import (
     IDEA_LABEL,
     IDEA_REPO,
@@ -570,10 +570,12 @@ class IssueDraftView(ui.LayoutView):
         item: ui.Item,
     ) -> None:
         self.session.busy = False
-        from cogs.errors import build_github_error_card, build_unexpected_card
+        from cogs.errors import build_github_error_card, build_quota_card, build_unexpected_card
 
         if isinstance(error, GitHubError):
             err_view = build_github_error_card(error)
+        elif isinstance(error, AIQuotaReachedError):
+            err_view = build_quota_card(error)
         else:
             incident_id = f"ERR-{uuid.uuid4().hex[:6].upper()}"
             logger.error("IssueDraftView error [%s]: %s", incident_id, error, exc_info=error)
@@ -606,6 +608,15 @@ class IssueDraftView(ui.LayoutView):
         self.session.busy = True
         await interaction.response.defer()
         try:
+            await self.cog._enforce_guild_ai_quota(self.session.guild_id, is_image=False)
+        except AIQuotaReachedError as exc:
+            self.session.busy = False
+            from cogs.errors import build_quota_card
+
+            await interaction.followup.send(view=build_quota_card(exc), ephemeral=True)
+            return
+
+        try:
             await interaction.edit_original_response(
                 view=_build_loading_view(
                     "Drafting your issue…",
@@ -624,6 +635,13 @@ class IssueDraftView(ui.LayoutView):
                 conversation_turns=self.session.conversation_turns,
                 current_draft=self.session.draft,
                 force_draft=True,
+                guild_settings=self.cog._get_guild_settings(self.session.guild_id),
+            )
+            await self.cog._record_guild_ai_usage(
+                self.session.guild_id,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                is_image=False,
             )
             self.session.draft = result.draft
             self.session.questions = []
@@ -850,6 +868,56 @@ class Issues(commands.Cog):
             return False
         return True
 
+    def _get_guild_settings(self, guild_id: Optional[int]) -> dict:
+        if not guild_id:
+            return {}
+        cache = getattr(self.bot, "settings_cache", None)
+        if isinstance(cache, dict):
+            return cache.get(guild_id, {}) or {}
+        return {}
+
+    async def _enforce_guild_ai_quota(self, guild_id: Optional[int], *, is_image: bool = False) -> None:
+        """Checks the server's weekly AI token or image quota and raises AIQuotaReachedError if exhausted."""
+        if not guild_id or not getattr(self.bot, "db_manager", None):
+            return
+        guild_settings = self._get_guild_settings(guild_id)
+        allowed, reason, usage = await self.bot.db_manager.check_ai_quota_allowance(
+            guild_id,
+            guild_settings,
+            is_image=is_image,
+        )
+        if not allowed:
+            reset_ts = (
+                usage.get("next_image_reset_ts") or usage.get("next_reset_ts")
+                if is_image
+                else usage.get("next_reset_ts")
+            )
+            raise AIQuotaReachedError(
+                reason or "Server AI quota reached.",
+                reset_ts=reset_ts,
+                is_image=is_image,
+            )
+
+    async def _record_guild_ai_usage(
+        self,
+        guild_id: Optional[int],
+        *,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        is_image: bool = False,
+    ) -> None:
+        """Records token or image usage from issue drafting against the server's weekly AI quota."""
+        if not guild_id or not getattr(self.bot, "db_manager", None):
+            return
+        if not is_image and input_tokens <= 0 and output_tokens <= 0:
+            return
+        await self.bot.db_manager.record_guild_ai_usage(
+            guild_id,
+            max(0, int(input_tokens)),
+            max(0, int(output_tokens)),
+            is_image=is_image,
+        )
+
     def _check_community_cooldown(self, user_id: int) -> Optional[float]:
         now = time.monotonic()
         expires_at = self._user_cooldowns.get(user_id, 0.0)
@@ -960,16 +1028,28 @@ class Issues(commands.Cog):
         images: list[IssueImage],
         is_owner: bool,
         author_id: int,
+        guild_id: Optional[int] = None,
     ) -> tuple[IssueTurnResult, Optional[str]]:
-        """Runs the first AI turn, falling back to a raw draft for the owner if AI is down."""
+        """Runs the first AI turn with guild quota enforcement, falling back to raw draft for owner on outage."""
+        await self._enforce_guild_ai_quota(guild_id, is_image=False)
         try:
             drafter = self._get_drafter()
             result = await drafter.process_turn(
                 raw_input,
                 issue_type=issue_type,
                 images=images,
+                guild_settings=self._get_guild_settings(guild_id),
+            )
+            await self._record_guild_ai_usage(
+                guild_id,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                is_image=False,
             )
             return result, None
+        except AIQuotaReachedError:
+            self._user_cooldowns.pop(author_id, None)
+            raise
         except AIError:
             if not is_owner:
                 self._user_cooldowns.pop(author_id, None)
@@ -1027,7 +1107,20 @@ class Issues(commands.Cog):
                 images=menu_view.initial_images,
                 is_owner=menu_view.is_owner,
                 author_id=menu_view.author_id,
+                guild_id=menu_view.guild_id,
             )
+        except AIQuotaReachedError as exc:
+            from cogs.errors import build_quota_card
+
+            quota_view = build_quota_card(exc)
+            if menu_view.message is not None:
+                try:
+                    await menu_view.message.edit(view=quota_view)
+                except Exception:
+                    await interaction.followup.send(view=quota_view, ephemeral=True)
+            else:
+                await interaction.followup.send(view=quota_view, ephemeral=True)
+            return
         except AIError as exc:
             from cogs.errors import build_ai_busy_card
 
@@ -1278,6 +1371,7 @@ class Issues(commands.Cog):
                 images=images,
                 is_owner=is_owner,
                 author_id=ctx.author.id,
+                guild_id=guild_id,
             )
 
         session = IssueDraftSession(
@@ -1363,8 +1457,10 @@ class Issues(commands.Cog):
 
             # On-demand AI mockup generation when explicitly requested in a reply
             if session.stage == "draft" and is_mockup_request(reply_text):
+                await self._enforce_guild_ai_quota(session.guild_id, is_image=True)
                 mockup = await drafter.generate_mockup(session.draft)
                 if mockup:
+                    await self._record_guild_ai_usage(session.guild_id, is_image=True)
                     non_mockups = [img for img in session.images if img.source != "mockup"]
                     if len(non_mockups) >= MAX_ISSUE_IMAGES:
                         non_mockups = non_mockups[: MAX_ISSUE_IMAGES - 1]
@@ -1374,6 +1470,7 @@ class Issues(commands.Cog):
                 else:
                     session.status_notice = "Could not generate a mockup right now."
             else:
+                await self._enforce_guild_ai_quota(session.guild_id, is_image=False)
                 if reply_text:
                     session.conversation_turns.append(reply_text)
                 elif new_images:
@@ -1395,6 +1492,13 @@ class Issues(commands.Cog):
                     conversation_turns=session.conversation_turns,
                     current_draft=session.draft,
                     force_draft=must_finalize,
+                    guild_settings=self._get_guild_settings(session.guild_id),
+                )
+                await self._record_guild_ai_usage(
+                    session.guild_id,
+                    input_tokens=result.input_tokens,
+                    output_tokens=result.output_tokens,
+                    is_image=False,
                 )
                 session.draft = result.draft
                 session.understanding = result.understanding
@@ -1411,6 +1515,14 @@ class Issues(commands.Cog):
                         if must_finalize
                         else None
                     )
+        except AIQuotaReachedError as exc:
+            from cogs.errors import build_quota_card
+
+            try:
+                await message.reply(view=build_quota_card(exc), mention_author=False)
+            except Exception:
+                pass
+            session.status_notice = "Server AI quota reached — kept previous draft."
         except AIError as exc:
             logger.warning("Issue draft reply handling failed: %s", exc)
             session.status_notice = f"Could not update right now ({exc}); kept previous state."
