@@ -318,7 +318,7 @@ def _build_turn_prompt(
         PRODUCT_OVERVIEW,
         "",
         "Your goal is to pinpoint the INTENDED BEHAVIOR with the user — NOT internal code or file paths.",
-        "- If the request is vague or ambiguous (for example 'support for mp3 files' without saying where or how MP3s should be handled), set \"needs_clarification\": true and ask 2-3 crisp, direct questions about the intended user-facing behavior.",
+        "- If the request is vague or ambiguous (for example 'support for mp3 files' without saying where or how MP3s should be handled), set \"needs_clarification\": true and ask 2-3 crisp, direct questions (each <= 95 characters so it fits cleanly in a Discord modal) about the intended user-facing behavior.",
         "- Do NOT ask fluff or trivia questions. Only ask what is genuinely needed to make the issue coherent.",
         "- Once the user answers (or if the initial request is already clear and specific), set \"needs_clarification\": false and produce a tight, value-dense draft.",
         "- Keep the draft concise and high-signal: a crisp title, a 1-2 sentence summary, and a short bullet list of concrete expected behavior. No filler prose, no guessed file paths.",

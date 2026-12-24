@@ -295,6 +295,40 @@ class IssueStartModal(ui.Modal):
         )
 
 
+class IssueAnswersModal(ui.Modal):
+    """Modal displaying each clarifying question above its own free-text answer input."""
+
+    def __init__(self, cog: "Issues", session: IssueDraftSession):
+        super().__init__(title="Answer Questions", timeout=300.0)
+        self.cog = cog
+        self.session = session
+        self.question_inputs: list[tuple[str, ui.TextInput]] = []
+
+        for idx, question in enumerate(session.questions[:5], start=1):
+            text_input = ui.TextInput(
+                style=discord.TextStyle.paragraph,
+                placeholder="Type your answer…",
+                required=True,
+                max_length=500,
+            )
+            label = ui.Label(
+                text=f"Question {idx}",
+                description=_truncate(question, 100),
+                component=text_input,
+            )
+            self.add_item(label)
+            self.question_inputs.append((question, text_input))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        qa_pairs = [
+            (question, (inp.value or "").strip())
+            for question, inp in self.question_inputs
+            if (inp.value or "").strip()
+        ]
+        await interaction.response.defer()
+        await self.cog._handle_answers_modal(interaction, self.session, qa_pairs)
+
+
 class IssueMenuView(ui.LayoutView):
     """Minimal neutral starter menu shown when running bare !issue or !idea."""
 
@@ -442,12 +476,12 @@ class IssueDraftView(ui.LayoutView):
             body_parts.append(q_lines)
 
         if self.session.is_owner:
-            reply_hint = "Reply to this message to answer (you can attach screenshots too)."
+            reply_hint = "Click Answer to respond to these questions."
         else:
             remaining = max(0, MAX_COMMUNITY_REFINEMENTS - self.session.refinement_count)
             reply_hint = (
-                f"Reply to this message to answer or attach screenshots ({remaining} "
-                f"{'reply' if remaining == 1 else 'replies'} left)."
+                f"Click Answer to respond ({remaining} "
+                f"{'round' if remaining == 1 else 'rounds'} left)."
             )
         body_parts.append(f"-# {reply_hint}")
         container.add_item(ui.TextDisplay("\n\n".join(body_parts)))
@@ -461,13 +495,13 @@ class IssueDraftView(ui.LayoutView):
         row = ui.ActionRow()
         disabled = self.session.busy or self.session.closed
 
-        draft_now_btn = ui.Button(
-            label="Draft Now",
+        answer_btn = ui.Button(
+            label="Answer",
             style=discord.ButtonStyle.primary,
             disabled=disabled,
         )
-        draft_now_btn.callback = self._on_draft_now
-        row.add_item(draft_now_btn)
+        answer_btn.callback = self._on_answer
+        row.add_item(answer_btn)
 
         cancel_btn = ui.Button(
             label="Cancel",
@@ -604,58 +638,14 @@ class IssueDraftView(ui.LayoutView):
             except Exception:
                 pass
 
-    async def _on_draft_now(self, interaction: discord.Interaction) -> None:
-        self.session.busy = True
-        await interaction.response.defer()
-        try:
-            await self.cog._enforce_guild_ai_quota(self.session.guild_id, is_image=False)
-        except AIQuotaReachedError as exc:
-            self.session.busy = False
-            from cogs.errors import build_quota_card
-
-            await interaction.followup.send(view=build_quota_card(exc), ephemeral=True)
+    async def _on_answer(self, interaction: discord.Interaction) -> None:
+        if not self.session.questions:
+            await interaction.response.send_message(
+                f"{Emojis.WARNING} There are no open questions to answer.",
+                ephemeral=True,
+            )
             return
-
-        try:
-            await interaction.edit_original_response(
-                view=_build_loading_view(
-                    "Drafting your issue…",
-                    "Putting together a concise draft from your notes.",
-                ),
-                attachments=[],
-            )
-        except Exception:
-            pass
-        try:
-            drafter = self.cog._get_drafter()
-            result = await drafter.process_turn(
-                self.session.raw_text,
-                issue_type=self.session.issue_type,
-                images=self.session.images,
-                conversation_turns=self.session.conversation_turns,
-                current_draft=self.session.draft,
-                force_draft=True,
-                guild_settings=self.cog._get_guild_settings(self.session.guild_id),
-            )
-            await self.cog._record_guild_ai_usage(
-                self.session.guild_id,
-                input_tokens=result.input_tokens,
-                output_tokens=result.output_tokens,
-                is_image=False,
-            )
-            self.session.draft = result.draft
-            self.session.questions = []
-            self.session.stage = "draft"
-            self.session.status_notice = None
-        except AIError:
-            self.session.stage = "draft"
-            self.session.questions = []
-            self.session.status_notice = "Drafted from your notes so far."
-        finally:
-            self.session.busy = False
-
-        updated = IssueDraftView(self.cog, self.session)
-        await interaction.edit_original_response(view=updated, attachments=updated.files)
+        await interaction.response.send_modal(IssueAnswersModal(self.cog, self.session))
 
     async def _on_submit(self, interaction: discord.Interaction) -> None:
         self.session.busy = True
@@ -1160,6 +1150,85 @@ class Issues(commands.Cog):
             sent = await interaction.followup.send(view=view, files=view.files, wait=True)
             session.message = sent
         self._register_draft(session)
+
+    async def _handle_answers_modal(
+        self,
+        interaction: discord.Interaction,
+        session: IssueDraftSession,
+        qa_pairs: list[tuple[str, str]],
+    ) -> None:
+        if session.closed or session.busy or not qa_pairs:
+            return
+
+        try:
+            await self._enforce_guild_ai_quota(session.guild_id, is_image=False)
+        except AIQuotaReachedError as exc:
+            from cogs.errors import build_quota_card
+
+            await interaction.followup.send(view=build_quota_card(exc), ephemeral=True)
+            return
+
+        session.busy = True
+        if session.message is not None:
+            try:
+                await session.message.edit(
+                    view=_build_loading_view(
+                        "Thinking…",
+                        "Putting together your issue from your answers.",
+                    ),
+                    attachments=[],
+                )
+            except Exception:
+                pass
+
+        formatted_qa = "\n".join(f"Q: {q}\nA: {a}" for q, a in qa_pairs)
+        session.conversation_turns.append(formatted_qa)
+        next_count = session.refinement_count + 1
+        must_finalize = (not session.is_owner) and next_count >= MAX_COMMUNITY_REFINEMENTS
+
+        try:
+            drafter = self._get_drafter()
+            result = await drafter.process_turn(
+                session.raw_text,
+                issue_type=session.issue_type,
+                images=session.images,
+                conversation_turns=session.conversation_turns,
+                current_draft=session.draft,
+                force_draft=must_finalize,
+                guild_settings=self._get_guild_settings(session.guild_id),
+            )
+            await self._record_guild_ai_usage(
+                session.guild_id,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                is_image=False,
+            )
+            session.draft = result.draft
+            session.understanding = result.understanding
+            session.questions = result.questions
+            session.refinement_count = next_count
+
+            if result.needs_clarification and not must_finalize:
+                session.stage = "clarifying"
+                session.status_notice = None
+            else:
+                session.stage = "draft"
+                session.status_notice = None
+        except AIError as exc:
+            logger.warning("Issue answer modal refinement failed: %s", exc)
+            session.status_notice = f"Could not update right now ({exc}); please try again."
+        except Exception as exc:
+            logger.error("Unexpected error handling issue answer modal: %s", exc, exc_info=True)
+            session.status_notice = "Unexpected error while updating — please try again."
+        finally:
+            session.busy = False
+
+        if session.message is not None and not session.closed:
+            updated = IssueDraftView(self, session)
+            try:
+                await session.message.edit(view=updated, attachments=updated.files)
+            except Exception as exc:
+                logger.warning("Failed to update issue card after answer modal: %s", exc)
 
     async def _handle_owner_decision(
         self,

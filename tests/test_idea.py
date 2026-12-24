@@ -15,6 +15,7 @@ from cogs.errors import ErrorCardView, ErrorHandler
 from cogs.help import HelpView, get_command_permissions
 from cogs.issues import (
     ApprovePendingIssueButton,
+    IssueAnswersModal,
     IssueApprovalView,
     IssueDraftView,
     IssueMenuView,
@@ -666,8 +667,21 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(clarify_view, IssueDraftView)
         self.assertEqual(clarify_view.session.stage, "clarifying")
         self.assertIsNone(_extract_container_accent(clarify_view))
-        self.assertEqual(_extract_view_button_labels(clarify_view), ["Draft Now", "Cancel"])
+        self.assertEqual(_extract_view_button_labels(clarify_view), ["Answer", "Cancel"])
         self.assertIn("Quick Questions", _extract_view_text(clarify_view))
+
+        # Clicking Answer sends IssueAnswersModal with ui.Label per question within Discord limits
+        answer_btn_inter = MagicMock()
+        answer_btn_inter.user = ctx.author
+        answer_btn_inter.response = MagicMock(send_modal=AsyncMock())
+        await clarify_view._on_answer(answer_btn_inter)
+        answer_btn_inter.response.send_modal.assert_awaited_once()
+        ans_modal = answer_btn_inter.response.send_modal.call_args.args[0]
+        self.assertIsInstance(ans_modal, IssueAnswersModal)
+        modal_dict = ans_modal.to_dict()
+        self.assertEqual(len(modal_dict["components"]), 1)
+        self.assertEqual(modal_dict["components"][0]["label"], "Question 1")
+        self.assertLessEqual(len(modal_dict["components"][0]["description"]), 100)
 
     async def test_ai_chatbot_ignores_replies_to_active_issue_draft(self):
         from cogs.ai.cog import AI
@@ -861,26 +875,30 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         )
         cog = Issues(bot)
 
-        # 1. Start with vague request -> Stage 2 Clarifying card (minimal buttons)
+        # 1. Start with vague request -> Stage 2 Clarifying card (only Answer + Cancel, no Draft Now)
         await cog.idea.callback(cog, ctx, text="support for mp3 files")
         clarify_view = ctx.reply.call_args.kwargs["view"]
         self.assertEqual(clarify_view.session.stage, "clarifying")
-        self.assertEqual(_extract_view_button_labels(clarify_view), ["Draft Now", "Cancel"])
+        self.assertEqual(_extract_view_button_labels(clarify_view), ["Answer", "Cancel"])
 
-        # 2. Reply answering questions -> automatically transitions to Stage 3 Final Draft
-        reply_msg = MagicMock()
-        reply_msg.author = ctx.author
-        reply_msg.author.bot = False
-        reply_msg.channel = ctx.channel
-        reply_msg.content = "In AI chat and /ask so Gemini can listen to voice notes/mp3s"
-        reply_msg.attachments = []
-        reply_msg.reference = MagicMock(message_id=sent_msg.id)
-        reply_msg.add_reaction = AsyncMock()
-        reply_msg.remove_reaction = AsyncMock()
+        # 2. Submit answers via Answer modal -> shows Thinking card then transitions to Stage 3 Final Draft
+        modal_inter = MagicMock()
+        modal_inter.user = ctx.author
+        modal_inter.response = MagicMock(defer=AsyncMock())
+        modal_inter.followup = MagicMock(send=AsyncMock())
 
-        await cog.on_draft_reply(reply_msg)
+        await cog._handle_answers_modal(
+            modal_inter,
+            clarify_view.session,
+            [
+                ("Where should MP3s be supported?", "In AI chat and /ask"),
+                ("Should AI transcribe/listen to them?", "Yes, so Gemini can listen to voice notes/mp3s"),
+            ],
+        )
         self.assertEqual(clarify_view.session.stage, "draft")
-        draft_view = sent_msg.edit.call_args.kwargs["view"]
+        self.assertEqual(sent_msg.edit.await_count, 2)
+        self.assertIn("Thinking", _extract_view_text(sent_msg.edit.call_args_list[0].kwargs["view"]))
+        draft_view = sent_msg.edit.call_args_list[1].kwargs["view"]
         self.assertIsNone(_extract_container_accent(draft_view))
         self.assertEqual(_extract_view_button_labels(draft_view), ["Post Issue", "Cancel"])
         self.assertIn("Expected Behavior", _extract_view_text(draft_view))
