@@ -806,6 +806,11 @@ class AI(commands.Cog):
         if message.author.id in getattr(self.bot, "blacklist_cache", set()):
             return
 
+        # Ignore replies targeted at an active interactive !issue / !idea draft card
+        issues_cog = self.bot.get_cog("Issues")
+        if issues_cog and issues_cog.is_active_draft_reply(message):
+            return
+
         channel_id = message.channel.id
         guild_id = message.guild.id if message.guild else None
 

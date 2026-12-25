@@ -243,7 +243,7 @@ async def main():
         # intents
         intents = discord.Intents.default()
         intents.message_content = True
-        exts = ["cogs.games", "cogs.dev", "cogs.fun", "cogs.ai", "cogs.settings", "cogs.logs", "cogs.tools", "cogs.errors", "cogs.analytics", "cogs.billing", "cogs.help"]
+        exts = ["cogs.games", "cogs.dev", "cogs.fun", "cogs.ai", "cogs.settings", "cogs.logs", "cogs.tools", "cogs.issues", "cogs.errors", "cogs.analytics", "cogs.billing", "cogs.help"]
 
         async with Spl1ceAI(
             # db_pool=pool,

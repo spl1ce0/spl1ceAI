@@ -107,6 +107,52 @@ class TestDatabaseManagerGuildDefaults(unittest.IsolatedAsyncioTestCase):
         finally:
             await legacy_conn.close()
 
+    async def test_pending_issues_crud_and_atomic_resolution(self):
+        pending_id = await self.db_manager.create_pending_issue(
+            requester_id=10101,
+            requester_name="Alex",
+            guild_id=20202,
+            guild_name="Test Guild",
+            channel_id=30303,
+            command_used="issue",
+            raw_text="add leaderboard",
+            title="Add Leaderboard",
+            body="## Summary\nAdd leaderboard",
+            labels_json='["idea", "community"]',
+            mermaid_diagram="flowchart LR\nA --> B",
+            attachments_json='[{"filename":"shot.png","b64":"AAAA"}]',
+        )
+        await self.db_manager.set_pending_issue_dm_message(pending_id, 40404, 50505)
+
+        stored = await self.db_manager.get_pending_issue(pending_id)
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored["status"], "pending")
+        self.assertEqual(stored["dm_message_id"], 50505)
+
+        listed = await self.db_manager.list_pending_issues(status="pending")
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["id"], pending_id)
+
+        first = await self.db_manager.resolve_pending_issue(
+            pending_id,
+            status="approved",
+            reviewed_by=99999,
+            github_issue_number=77,
+            github_issue_url="https://github.com/spl1ce0/spl1ceAI/issues/77",
+        )
+        second = await self.db_manager.resolve_pending_issue(
+            pending_id,
+            status="rejected",
+            reviewed_by=99999,
+        )
+        self.assertTrue(first)
+        self.assertFalse(second)
+
+        final_row = await self.db_manager.get_pending_issue(pending_id)
+        self.assertEqual(final_row["status"], "approved")
+        self.assertEqual(final_row["github_issue_number"], 77)
+        self.assertEqual(final_row["attachments_json"], "[]")
+
 
 if __name__ == "__main__":
     unittest.main()

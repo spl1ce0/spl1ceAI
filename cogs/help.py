@@ -28,7 +28,7 @@ CATEGORY_CONFIG = {
     "tools": {
         "name": "Tools",
         "emoji": "🛠️",
-        "cogs": ["Settings", "Billing", "Tools", "Logs", "Analytics"],
+        "cogs": ["Settings", "Billing", "Tools", "Issues", "Logs", "Analytics"],
         "description": "Server configuration, system instructions, and utilities."
     },
     "other": {
