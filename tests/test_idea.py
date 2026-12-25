@@ -539,8 +539,8 @@ class TestIssueDrafter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(passed_contents[1]["mime_type"], "image/png")
         self.assertEqual(passed_contents[1]["data"], b"\x89PNGclip")
         sys_override = mock_manager.execute.call_args.kwargs.get("system_instruction_override", "")
-        self.assertIn("HOW SPL1CEAI CURRENTLY WORKS", sys_override)
-        self.assertIn("CURRENT COMMANDS & FEATURES", sys_override)
+        self.assertIn("HOW SPL1CEAI WORKS:", sys_override)
+        self.assertIn("spl1ceAI Discord bot features", sys_override)
 
         mockup = await drafter.generate_mockup(result.draft)
         self.assertIsNotNone(mockup)
@@ -551,8 +551,10 @@ class TestIssueDrafter(unittest.IsolatedAsyncioTestCase):
         from cogs.ai.context import MAX_CONTEXT_TOKENS, REQUEST_OVERHEAD_TOKENS, estimate_tokens
 
         ai_ctx = build_product_context("support for mp3 files in ai chat")
-        self.assertIn("cogs/README.md", ai_ctx)
+        self.assertIn("spl1ceAI Discord bot features", ai_ctx)
         self.assertIn("cogs/ai/README.md", ai_ctx)
+        ai_sys = _build_system_instruction(ai_ctx)
+        self.assertLessEqual(estimate_tokens(ai_sys), 1200)
 
         games_ctx = build_product_context("add a blackjack leaderboard")
         self.assertIn("cogs/games/README.md", games_ctx)
@@ -560,11 +562,12 @@ class TestIssueDrafter(unittest.IsolatedAsyncioTestCase):
         billing_ctx = build_product_context("fix polar premium checkout plan")
         self.assertIn("cogs/billing/README.md", billing_ctx)
 
-        # Even with 4 screenshots attached, system instructions leave room inside MAX_CONTEXT_TOKENS
+        # Even with 4 screenshots attached, system instructions stay lean and leave plenty of room
         vision_ctx = build_product_context("support for mp3 files", max_chars=VISION_CONTEXT_MAX_CHARS)
         sys_inst = _build_system_instruction(vision_ctx, has_images=True)
+        self.assertLessEqual(estimate_tokens(sys_inst), 1000)
         remaining = MAX_CONTEXT_TOKENS - REQUEST_OVERHEAD_TOKENS - estimate_tokens(sys_inst)
-        self.assertGreater(remaining, 4500)
+        self.assertGreater(remaining, 6500)
 
     async def test_model_query_system_instruction_override_replaces_persona_and_resets(self):
         from cogs.ai.ai import AIResponse, Model

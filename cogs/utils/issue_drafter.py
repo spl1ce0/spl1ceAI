@@ -20,14 +20,20 @@ MAX_BEHAVIOR_POINTS = 6
 MAX_DRAFT_LABELS = 3
 MAX_ISSUE_IMAGES = 4
 
-DEFAULT_CONTEXT_MAX_CHARS = 10000
-VISION_CONTEXT_MAX_CHARS = 5800
+DEFAULT_CONTEXT_MAX_CHARS = 2200
+VISION_CONTEXT_MAX_CHARS = 1450
 
 PRODUCT_OVERVIEW = (
-    "spl1ceAI is a Discord bot with AI chat (text, vision, image generation, weekly quotas, BYOK), "
-    "server settings (/settings), mini-games (Blackjack, Connect 4, wallet/daily economy), utility commands "
-    "(/ytmp3, /quote, /avatar, /invite, /support), interactive !issue/!idea GitHub drafting, "
-    "owner analytics/dev tooling, and a companion web dashboard."
+    "spl1ceAI Discord bot features (all interactive UI uses Discord Components V2):\n"
+    "- AI: /ask, /summarize, /summon, /quota, multi-channel chatbot (mention/bot-role/reply). "
+    "Hosted Gemini failover + BYOK (Gemini/OpenAI/Anthropic/Grok/DeepSeek/GLM), vision, image gen, math rendering. "
+    "Free: 100k tok/wk, 1 img/14d, 2 chatbot channels, no vision. "
+    "Premium (Polar): 1M tok/wk, 7 imgs/wk, 10 chatbot channels, vision, custom prompt. BYOK: unmetered.\n"
+    "- Games & Economy: /blackjack, /connect_four (AI/PvP/matchmaking), /wallet, /daily.\n"
+    "- Settings & Billing: /settings (prefix, chatbot channels, log channel, reply ping, BYOK, custom prompt, footers), "
+    "/premium, web dashboard (Discord OAuth2).\n"
+    "- Utility & Fun: /ytmp3 (YouTube→MP3), /quote (+ message context menu), /avatar, /invite, /support, /help, "
+    "/are_you_alive, /sealion, /ban, !issue/!idea (modal GitHub issue builder), owner-only Dev & Analytics commands."
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -130,21 +136,75 @@ def is_mockup_request(text: str) -> bool:
     return bool(_MOCKUP_REQUEST_RE.search(text or ""))
 
 
-def _read_readme_trimmed(path: Path, *, max_chars: int, strip_dev_guidelines: bool = False) -> str:
-    try:
-        text = path.read_text(encoding="utf-8").strip()
-    except OSError:
+def _extract_relevant_snippets(text: str, query_tokens: set[str], *, max_chars: int) -> str:
+    """Extracts the highest-signal user-facing lines/paragraphs from a live README matching the query."""
+    if not text or max_chars <= 0:
         return ""
-    if not text:
+
+    drop_headings = (
+        "## 💡 developer guidelines",
+        "## 🗄️ database tables",
+        "## 🤝 contributing",
+        "## 📄 license",
+    )
+    chunks: list[tuple[int, int, str]] = []
+    skipping = False
+    current_heading = ""
+    order = 0
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        lower = stripped.lower()
+        if stripped.startswith("## "):
+            skipping = any(lower.startswith(h) for h in drop_headings)
+            current_heading = stripped.lstrip("# ").strip()
+            continue
+        if skipping or not stripped or stripped == "---" or re.fullmatch(r"[\|\s:\-]+", stripped):
+            continue
+        if stripped.startswith("# "):
+            continue
+        if stripped.startswith("### "):
+            current_heading = stripped.lstrip("# ").strip()
+            continue
+
+        if stripped.startswith("|") and stripped.endswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if cells and cells[0].lower() in ("cog file", "feature", "variable", "table name"):
+                continue
+            cleaned = " | ".join(c for c in cells if c)
+        else:
+            cleaned = stripped
+
+        cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned).replace("**", "")
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) < 20:
+            continue
+
+        line_tokens = set(re.findall(r"[a-z0-9_]+", f"{current_heading} {cleaned}".lower()))
+        overlap = len(line_tokens & query_tokens)
+        chunks.append((overlap, order, cleaned))
+        order += 1
+
+    if not chunks:
         return ""
-    if strip_dev_guidelines:
-        marker = "## 💡 Developer Guidelines"
-        idx = text.find(marker)
-        if idx != -1:
-            text = text[:idx].rstrip()
-    if len(text) > max_chars:
-        text = text[: max_chars - 1].rstrip() + "…"
-    return text
+
+    # Rank by keyword relevance first, breaking ties by document order so top summaries win
+    ranked = sorted(chunks, key=lambda item: (-item[0], item[1]))
+    selected: list[tuple[int, str]] = []
+    used = 0
+    for _, idx, line in ranked:
+        if used + len(line) + 1 > max_chars:
+            if not selected:
+                selected.append((idx, line[: max_chars - 1].rstrip() + "…"))
+            continue
+        selected.append((idx, line))
+        used += len(line) + 1
+        if used >= max_chars - 40:
+            break
+
+    # Restore original document order for coherent reading
+    selected.sort(key=lambda item: item[0])
+    return "\n".join(line for _, line in selected)
 
 
 def build_product_context(
@@ -153,57 +213,42 @@ def build_product_context(
     max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
     repo_root: Optional[Path] = None,
 ) -> str:
-    """Builds live product context from the repo's README docs, tailored to the user's request.
+    """Builds lean, high-signal product context (~600-850 tokens total).
 
-    Always includes the command/cog overview from `cogs/README.md` plus up to 2 relevant
-    subsystem READMEs matched by keywords, capped to `max_chars` so it stays well within
-    the model context token budget.
+    Always includes the compact `PRODUCT_OVERVIEW` covering every command/tier, plus
+    query-matched live snippets from the best-matching subsystem README so `!issue`
+    knows how `spl1ceAI` actually works without burning server AI quota.
     """
     root = repo_root or _REPO_ROOT
     tokens = set(re.findall(r"[a-z0-9_]+", (query_text or "").lower()))
 
-    sections: list[str] = []
-    remaining = max(500, int(max_chars))
+    sections = [PRODUCT_OVERVIEW]
+    remaining = max(0, int(max_chars) - len(PRODUCT_OVERVIEW) - 60)
+    if remaining < 200:
+        return PRODUCT_OVERVIEW
 
-    cogs_readme = _read_readme_trimmed(
-        root / "cogs" / "README.md",
-        max_chars=min(remaining, 4200),
-        strip_dev_guidelines=True,
-    )
-    if cogs_readme:
-        block = f"=== CURRENT COMMANDS & FEATURES (cogs/README.md) ===\n{cogs_readme}"
-        sections.append(block)
-        remaining -= len(block)
-
-    # Score subsystem READMEs by keyword overlap with the user's topic + conversation
-    scored: list[tuple[int, str, str]] = []
+    best_match: Optional[tuple[int, str, str]] = None
     for title, rel_path, keywords in _SUBSYSTEM_READMES:
         score = sum(1 for kw in keywords if kw in tokens)
-        if score > 0:
-            scored.append((score, title, rel_path))
-    scored.sort(key=lambda item: item[0], reverse=True)
+        if score > 0 and (best_match is None or score > best_match[0]):
+            best_match = (score, title, rel_path)
 
-    if scored:
-        for _, title, rel_path in scored[:2]:
-            if remaining < 600:
-                break
-            content = _read_readme_trimmed(
-                root / rel_path,
-                max_chars=min(remaining - 80, 5600),
-                strip_dev_guidelines=True,
-            )
-            if content:
-                block = f"=== {title.upper()} ({rel_path}) ===\n{content}"
-                sections.append(block)
-                remaining -= len(block)
-    elif remaining >= 800:
-        # Fallback to top-level README feature overview when no specific subsystem matched
-        top_readme = _read_readme_trimmed(root / "README.md", max_chars=min(remaining - 80, 2600))
-        if top_readme:
-            sections.append(f"=== PROJECT OVERVIEW (README.md) ===\n{top_readme}")
+    target_files: list[tuple[str, str]] = []
+    if best_match is not None:
+        target_files.append((best_match[1], best_match[2]))
+    else:
+        target_files.append(("Commands", "cogs/README.md"))
 
-    if not sections:
-        return PRODUCT_OVERVIEW
+    for title, rel_path in target_files:
+        try:
+            raw = (root / rel_path).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        snippet = _extract_relevant_snippets(raw, tokens, max_chars=remaining)
+        if snippet:
+            sections.append(f"[{title} — {rel_path}]\n{snippet}")
+            break
+
     return "\n\n".join(sections)
 
 
@@ -442,42 +487,24 @@ def _build_system_instruction(
 ) -> str:
     allowed_labels = ", ".join(sorted(set(LABEL_METADATA.keys()) - {"community"}))
     parts = [
-        "You are a sharp, senior product maintainer for the spl1ceAI Discord bot.",
-        "Your job is to collaborate with the user to produce a concise, value-dense GitHub issue describing the intended user-facing behavior.",
+        "You are a maintainer assistant for the spl1ceAI Discord bot. Produce concise, value-dense GitHub issues describing intended user-facing behavior.",
         "",
-        "HOW SPL1CEAI CURRENTLY WORKS (read this carefully before asking any questions):",
+        "HOW SPL1CEAI WORKS:",
         product_context,
         "",
-        "RULES FOR CLARIFYING QUESTIONS:",
-        "- Ground every question in how spl1ceAI ACTUALLY works above. NEVER ask clueless questions about things already defined in the docs (e.g. do not ask if a documented command/feature exists, what UI framework is used, or generic boilerplate).",
-        "- Only set \"needs_clarification\": true when there is a genuine, non-obvious product decision that changes what the user wants (e.g., which existing command or trigger should handle it, Free vs Premium/BYOK gating, global vs per-server scope, or key edge-case behavior).",
-        "- Ask at most 2-3 crisp, direct questions (each <= 95 characters so it fits cleanly in a Discord modal label).",
-        "- If the request is already clear and actionable given how spl1ceAI works, set \"needs_clarification\": false and draft directly — never invent filler questions.",
+        "RULES:",
+        "- Ground questions in how spl1ceAI works above. Never ask about already-documented commands/features, UI framework, or trivial details.",
+        "- Set needs_clarification=true ONLY for genuine behavioral ambiguities (<=3 crisp questions, each <=95 chars). If already clear, draft directly.",
+        "- Keep the draft user-facing and high-signal (no code/file paths, no fluff).",
         "",
-        "RULES FOR THE DRAFT:",
-        "- Focus on intended user-facing behavior, NOT internal code structure or file paths.",
-        "- Keep it value-dense: a crisp title, a 1-2 sentence summary, and concrete expected behavior bullets. Zero fluff.",
-        "",
-        "OUTPUT FORMAT — Return ONLY a single valid JSON object with these exact keys (no markdown prose outside the JSON):",
-        "{",
-        '  "needs_clarification": true or false,',
-        '  "understanding": "1 short sentence confirming what you understood so far",',
-        '  "questions": ["Up to 3 short behavioral questions (<= 95 chars each) if needs_clarification is true, otherwise []"],',
-        '  "draft": {',
-        '    "title": "Concise single-line issue title (<= 75 chars)",',
-        '    "summary": "1-2 short, value-dense sentences describing the goal or bug.",',
-        '    "expected_behavior": ["Concrete behavior bullet 1", "Concrete behavior bullet 2"],',
-        f'    "labels": ["1-3 labels from: {allowed_labels}"]',
-        "  }",
-        "}",
+        "Return ONLY valid JSON (no extra prose):",
+        '{"needs_clarification":bool,"understanding":"1 short sentence","questions":["<=95 char question"],'
+        f'"draft":{{"title":"<=75 chars","summary":"1-2 concise sentences","expected_behavior":["concrete bullet"],"labels":["1-3 of: {allowed_labels}"]}}}}',
     ]
     if has_images:
-        parts.append("- Attached screenshots are provided; inspect them closely and incorporate what you see.")
+        parts.append("- Inspect attached screenshots and use what you see.")
     if force_draft:
-        parts.append(
-            "- IMPORTANT: Finalize now. You MUST set \"needs_clarification\": false, \"questions\": [], "
-            "and produce the best concise draft from what you have."
-        )
+        parts.append("- Finalize now: needs_clarification MUST be false and questions MUST be [].")
     return "\n".join(parts)
 
 
