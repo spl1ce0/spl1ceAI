@@ -3,6 +3,7 @@ import re
 import base64
 import logging
 import asyncio
+import contextvars
 import json
 import os
 import datetime
@@ -31,6 +32,11 @@ from .context import (
 )
 
 logger = logging.getLogger(__name__)
+
+_SYSTEM_INSTRUCTION_OVERRIDE: contextvars.ContextVar[typing.Optional[str]] = contextvars.ContextVar(
+    "_system_instruction_override",
+    default=None,
+)
 
 class AIUsage:
     def __init__(self, prompt_tokens: int, completion_tokens: int):
@@ -98,6 +104,9 @@ class Model(ABC):
         self.clients = clients
         
     def _get_system_instructions(self, custom_prompt: typing.Optional[str] = None) -> str:
+        override = _SYSTEM_INSTRUCTION_OVERRIDE.get()
+        if override is not None:
+            return override
         today_str = datetime.datetime.now().strftime("%A, %B %d, %Y")
         base = self.system_instruction_template.format(today_str=today_str) if self.system_instruction_template else ""
         if custom_prompt:
@@ -117,15 +126,32 @@ class Model(ABC):
         pass
 
 
-    async def query(self, contents: list, timeout: float = 15.0, custom_prompt: typing.Optional[str] = None, image_quota_checker: typing.Optional[typing.Callable] = None, custom_key: typing.Optional[str] = None) -> AIResponse:
-        # Reserve system instructions and request framing on every provider attempt.
-        instruction_tokens = estimate_tokens(self._get_system_instructions(custom_prompt))
-        budget = MAX_CONTEXT_TOKENS - REQUEST_OVERHEAD_TOKENS - instruction_tokens
-        if budget <= 0:
-            raise AIConfigurationError("System instructions exceed the context token limit. Shorten the server custom prompt.")
-        query_contents = contents if self.supports_vision else [item for item in contents if isinstance(item, str)]
-        query_contents = limit_contents(query_contents, budget)
-        response = await self._execute_query(query_contents, timeout, custom_prompt=custom_prompt, custom_key=custom_key)
+    async def query(
+        self,
+        contents: list,
+        timeout: float = 15.0,
+        custom_prompt: typing.Optional[str] = None,
+        image_quota_checker: typing.Optional[typing.Callable] = None,
+        custom_key: typing.Optional[str] = None,
+        system_instruction_override: typing.Optional[str] = None,
+    ) -> AIResponse:
+        override_token = (
+            _SYSTEM_INSTRUCTION_OVERRIDE.set(system_instruction_override)
+            if system_instruction_override is not None
+            else None
+        )
+        try:
+            # Reserve system instructions and request framing on every provider attempt.
+            instruction_tokens = estimate_tokens(self._get_system_instructions(custom_prompt))
+            budget = MAX_CONTEXT_TOKENS - REQUEST_OVERHEAD_TOKENS - instruction_tokens
+            if budget <= 0:
+                raise AIConfigurationError("System instructions exceed the context token limit. Shorten the server custom prompt.")
+            query_contents = contents if self.supports_vision else [item for item in contents if isinstance(item, str)]
+            query_contents = limit_contents(query_contents, budget)
+            response = await self._execute_query(query_contents, timeout, custom_prompt=custom_prompt, custom_key=custom_key)
+        finally:
+            if override_token is not None:
+                _SYSTEM_INSTRUCTION_OVERRIDE.reset(override_token)
         response.model_name = self.name
         response.display_name = self.display_name
         response.provider = self.provider
@@ -865,7 +891,13 @@ class ModelManager:
                 continue
             self.models[name] = model_class(name, config, self.clients, default_instruction=default_inst)
 
-    async def execute(self, guild_settings: dict, contents: list, image_quota_checker: typing.Optional[typing.Callable] = None) -> AIResponse:
+    async def execute(
+        self,
+        guild_settings: dict,
+        contents: list,
+        image_quota_checker: typing.Optional[typing.Callable] = None,
+        system_instruction_override: typing.Optional[str] = None,
+    ) -> AIResponse:
         """Consolidates dynamic resilient failover pipeline execution (with BYOK support)."""
         from cogs.utils.exceptions import (
             AIError,
@@ -916,7 +948,14 @@ class ModelManager:
                 actual_timeout = timeout + 90.0 if model.supports_image_gen else timeout
                 logger.info(f"Attempting response using model: {name} (timeout: {actual_timeout}s, byok={'yes' if custom_key else 'no'})")
                 response = await asyncio.wait_for(
-                    model.query(contents, timeout=actual_timeout, custom_prompt=custom_prompt, image_quota_checker=image_quota_checker, custom_key=custom_key),
+                    model.query(
+                        contents,
+                        timeout=actual_timeout,
+                        custom_prompt=custom_prompt,
+                        image_quota_checker=image_quota_checker,
+                        custom_key=custom_key,
+                        system_instruction_override=system_instruction_override,
+                    ),
                     timeout=float(actual_timeout)
                 )
                 if name != model_names[0]:

@@ -41,9 +41,13 @@ from cogs.utils.github import (
     upload_issue_assets,
 )
 from cogs.utils.issue_drafter import (
+    DEFAULT_CONTEXT_MAX_CHARS,
     IssueDraft,
     IssueDrafter,
     IssueImage,
+    VISION_CONTEXT_MAX_CHARS,
+    _build_system_instruction,
+    build_product_context,
     deserialize_issue_images,
     is_mockup_request,
     parse_turn_json,
@@ -534,11 +538,56 @@ class TestIssueDrafter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(passed_contents), 2)
         self.assertEqual(passed_contents[1]["mime_type"], "image/png")
         self.assertEqual(passed_contents[1]["data"], b"\x89PNGclip")
+        sys_override = mock_manager.execute.call_args.kwargs.get("system_instruction_override", "")
+        self.assertIn("HOW SPL1CEAI CURRENTLY WORKS", sys_override)
+        self.assertIn("CURRENT COMMANDS & FEATURES", sys_override)
 
         mockup = await drafter.generate_mockup(result.draft)
         self.assertIsNotNone(mockup)
         self.assertEqual(mockup.source, "mockup")
         self.assertEqual(mockup.data, b"\x89PNGmockup")
+
+    def test_build_product_context_selects_relevant_readmes_within_token_budget(self):
+        from cogs.ai.context import MAX_CONTEXT_TOKENS, REQUEST_OVERHEAD_TOKENS, estimate_tokens
+
+        ai_ctx = build_product_context("support for mp3 files in ai chat")
+        self.assertIn("cogs/README.md", ai_ctx)
+        self.assertIn("cogs/ai/README.md", ai_ctx)
+
+        games_ctx = build_product_context("add a blackjack leaderboard")
+        self.assertIn("cogs/games/README.md", games_ctx)
+
+        billing_ctx = build_product_context("fix polar premium checkout plan")
+        self.assertIn("cogs/billing/README.md", billing_ctx)
+
+        # Even with 4 screenshots attached, system instructions leave room inside MAX_CONTEXT_TOKENS
+        vision_ctx = build_product_context("support for mp3 files", max_chars=VISION_CONTEXT_MAX_CHARS)
+        sys_inst = _build_system_instruction(vision_ctx, has_images=True)
+        remaining = MAX_CONTEXT_TOKENS - REQUEST_OVERHEAD_TOKENS - estimate_tokens(sys_inst)
+        self.assertGreater(remaining, 4500)
+
+    async def test_model_query_system_instruction_override_replaces_persona_and_resets(self):
+        from cogs.ai.ai import AIResponse, Model
+
+        seen_instructions: list[str] = []
+
+        class DummyModel(Model):
+            async def _execute_query(self, contents, timeout=15.0, custom_prompt=None, custom_key=None):
+                seen_instructions.append(self._get_system_instructions(custom_prompt))
+                return AIResponse("ok", prompt_tokens=10, completion_tokens=5)
+
+        model = DummyModel(
+            "dummy",
+            {"provider": "gemini", "model_id": "dummy"},
+            clients={},
+            default_instruction="CHILL DISCORD BOT PERSONA",
+        )
+
+        await model.query(["hello"], system_instruction_override="MAINTAINER OVERRIDE")
+        await model.query(["hello again"])
+
+        self.assertEqual(seen_instructions[0], "MAINTAINER OVERRIDE")
+        self.assertEqual(seen_instructions[1], "CHILL DISCORD BOT PERSONA")
 
 
 class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):

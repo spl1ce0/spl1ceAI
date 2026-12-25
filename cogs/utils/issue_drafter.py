@@ -2,6 +2,7 @@ import base64
 from dataclasses import dataclass, field
 import json
 import logging
+from pathlib import Path
 import re
 from typing import Iterable, Optional, Sequence
 
@@ -19,10 +20,65 @@ MAX_BEHAVIOR_POINTS = 6
 MAX_DRAFT_LABELS = 3
 MAX_ISSUE_IMAGES = 4
 
+DEFAULT_CONTEXT_MAX_CHARS = 10000
+VISION_CONTEXT_MAX_CHARS = 5800
+
 PRODUCT_OVERVIEW = (
-    "spl1ceAI is a Discord bot with AI chat (text, vision, image generation), "
-    "server settings, mini-games (Blackjack, Connect 4, economy), utility commands "
-    "(YouTube-to-MP3, quote cards, avatar/invite/support), and a companion web dashboard."
+    "spl1ceAI is a Discord bot with AI chat (text, vision, image generation, weekly quotas, BYOK), "
+    "server settings (/settings), mini-games (Blackjack, Connect 4, wallet/daily economy), utility commands "
+    "(/ytmp3, /quote, /avatar, /invite, /support), interactive !issue/!idea GitHub drafting, "
+    "owner analytics/dev tooling, and a companion web dashboard."
+)
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+_SUBSYSTEM_READMES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "AI Subsystem",
+        "cogs/ai/README.md",
+        (
+            "ai", "chat", "chatbot", "ask", "summarize", "summon", "quota", "token",
+            "vision", "image", "byok", "model", "gemini", "grok", "openai", "claude",
+            "deepseek", "glm", "prompt", "context", "attachment", "file", "mp3",
+            "audio", "voice", "pdf", "video", "math", "latex", "mention", "reply",
+            "failover", "search", "channel", "thread",
+        ),
+    ),
+    (
+        "Games & Economy",
+        "cogs/games/README.md",
+        (
+            "game", "blackjack", "bj", "casino", "connect", "c4", "wallet", "bal",
+            "balance", "daily", "coin", "money", "bet", "economy", "leaderboard",
+            "streak", "table", "mcts", "pvp",
+        ),
+    ),
+    (
+        "Billing, Premium & Dashboard",
+        "cogs/billing/README.md",
+        (
+            "premium", "billing", "polar", "subscribe", "plan", "upgrade", "checkout",
+            "portal", "webhook", "dashboard", "website", "oauth", "login", "cookie",
+            "price", "tier", "subscription",
+        ),
+    ),
+    (
+        "Analytics & Telemetry",
+        "cogs/analytics/README.md",
+        (
+            "analytics", "telemetry", "chart", "stats", "inspect", "dossier",
+            "audit", "uptime", "heatmap", "latency", "error", "vps", "cpu", "ram",
+        ),
+    ),
+    (
+        "Utilities, Settings & Database",
+        "cogs/utils/README.md",
+        (
+            "db", "database", "sqlite", "setting", "config", "prefix", "log",
+            "quote", "card", "blacklist", "github", "issue", "idea", "pending",
+            "welcome", "ytmp3", "avatar", "help",
+        ),
+    ),
 )
 
 _MOCKUP_REQUEST_RE = re.compile(
@@ -72,6 +128,83 @@ class IssueTurnResult:
 def is_mockup_request(text: str) -> bool:
     """Returns True when a user reply explicitly asks the bot to generate a visual mockup."""
     return bool(_MOCKUP_REQUEST_RE.search(text or ""))
+
+
+def _read_readme_trimmed(path: Path, *, max_chars: int, strip_dev_guidelines: bool = False) -> str:
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    if not text:
+        return ""
+    if strip_dev_guidelines:
+        marker = "## 💡 Developer Guidelines"
+        idx = text.find(marker)
+        if idx != -1:
+            text = text[:idx].rstrip()
+    if len(text) > max_chars:
+        text = text[: max_chars - 1].rstrip() + "…"
+    return text
+
+
+def build_product_context(
+    query_text: str,
+    *,
+    max_chars: int = DEFAULT_CONTEXT_MAX_CHARS,
+    repo_root: Optional[Path] = None,
+) -> str:
+    """Builds live product context from the repo's README docs, tailored to the user's request.
+
+    Always includes the command/cog overview from `cogs/README.md` plus up to 2 relevant
+    subsystem READMEs matched by keywords, capped to `max_chars` so it stays well within
+    the model context token budget.
+    """
+    root = repo_root or _REPO_ROOT
+    tokens = set(re.findall(r"[a-z0-9_]+", (query_text or "").lower()))
+
+    sections: list[str] = []
+    remaining = max(500, int(max_chars))
+
+    cogs_readme = _read_readme_trimmed(
+        root / "cogs" / "README.md",
+        max_chars=min(remaining, 4200),
+        strip_dev_guidelines=True,
+    )
+    if cogs_readme:
+        block = f"=== CURRENT COMMANDS & FEATURES (cogs/README.md) ===\n{cogs_readme}"
+        sections.append(block)
+        remaining -= len(block)
+
+    # Score subsystem READMEs by keyword overlap with the user's topic + conversation
+    scored: list[tuple[int, str, str]] = []
+    for title, rel_path, keywords in _SUBSYSTEM_READMES:
+        score = sum(1 for kw in keywords if kw in tokens)
+        if score > 0:
+            scored.append((score, title, rel_path))
+    scored.sort(key=lambda item: item[0], reverse=True)
+
+    if scored:
+        for _, title, rel_path in scored[:2]:
+            if remaining < 600:
+                break
+            content = _read_readme_trimmed(
+                root / rel_path,
+                max_chars=min(remaining - 80, 5600),
+                strip_dev_guidelines=True,
+            )
+            if content:
+                block = f"=== {title.upper()} ({rel_path}) ===\n{content}"
+                sections.append(block)
+                remaining -= len(block)
+    elif remaining >= 800:
+        # Fallback to top-level README feature overview when no specific subsystem matched
+        top_readme = _read_readme_trimmed(root / "README.md", max_chars=min(remaining - 80, 2600))
+        if top_readme:
+            sections.append(f"=== PROJECT OVERVIEW (README.md) ===\n{top_readme}")
+
+    if not sections:
+        return PRODUCT_OVERVIEW
+    return "\n\n".join(sections)
 
 
 def serialize_issue_images(images: Sequence[IssueImage]) -> str:
@@ -301,33 +434,35 @@ def render_github_issue_markdown(
     return f"{body}\n\n---\n{footer}"
 
 
-def _build_turn_prompt(
-    raw_text: str,
+def _build_system_instruction(
+    product_context: str,
     *,
-    issue_type: str = "idea",
-    conversation_turns: Optional[Sequence[str]] = None,
-    current_draft: Optional[IssueDraft] = None,
     has_images: bool = False,
     force_draft: bool = False,
 ) -> str:
     allowed_labels = ", ".join(sorted(set(LABEL_METADATA.keys()) - {"community"}))
-    kind_hint = "Bug Report" if issue_type == "bug" else "Feature / Idea"
-
     parts = [
-        "You are helping a user write a tight, value-dense GitHub issue for the spl1ceAI Discord bot.",
-        PRODUCT_OVERVIEW,
+        "You are a sharp, senior product maintainer for the spl1ceAI Discord bot.",
+        "Your job is to collaborate with the user to produce a concise, value-dense GitHub issue describing the intended user-facing behavior.",
         "",
-        "Your goal is to pinpoint the INTENDED BEHAVIOR with the user — NOT internal code or file paths.",
-        "- If the request is vague or ambiguous (for example 'support for mp3 files' without saying where or how MP3s should be handled), set \"needs_clarification\": true and ask 2-3 crisp, direct questions (each <= 95 characters so it fits cleanly in a Discord modal) about the intended user-facing behavior.",
-        "- Do NOT ask fluff or trivia questions. Only ask what is genuinely needed to make the issue coherent.",
-        "- Once the user answers (or if the initial request is already clear and specific), set \"needs_clarification\": false and produce a tight, value-dense draft.",
-        "- Keep the draft concise and high-signal: a crisp title, a 1-2 sentence summary, and a short bullet list of concrete expected behavior. No filler prose, no guessed file paths.",
+        "HOW SPL1CEAI CURRENTLY WORKS (read this carefully before asking any questions):",
+        product_context,
         "",
-        "Return ONLY a single valid JSON object with these exact keys (no prose outside the JSON):",
+        "RULES FOR CLARIFYING QUESTIONS:",
+        "- Ground every question in how spl1ceAI ACTUALLY works above. NEVER ask clueless questions about things already defined in the docs (e.g. do not ask if a documented command/feature exists, what UI framework is used, or generic boilerplate).",
+        "- Only set \"needs_clarification\": true when there is a genuine, non-obvious product decision that changes what the user wants (e.g., which existing command or trigger should handle it, Free vs Premium/BYOK gating, global vs per-server scope, or key edge-case behavior).",
+        "- Ask at most 2-3 crisp, direct questions (each <= 95 characters so it fits cleanly in a Discord modal label).",
+        "- If the request is already clear and actionable given how spl1ceAI works, set \"needs_clarification\": false and draft directly — never invent filler questions.",
+        "",
+        "RULES FOR THE DRAFT:",
+        "- Focus on intended user-facing behavior, NOT internal code structure or file paths.",
+        "- Keep it value-dense: a crisp title, a 1-2 sentence summary, and concrete expected behavior bullets. Zero fluff.",
+        "",
+        "OUTPUT FORMAT — Return ONLY a single valid JSON object with these exact keys (no markdown prose outside the JSON):",
         "{",
         '  "needs_clarification": true or false,',
         '  "understanding": "1 short sentence confirming what you understood so far",',
-        '  "questions": ["Up to 3 short behavioral questions if needs_clarification is true, otherwise []"],',
+        '  "questions": ["Up to 3 short behavioral questions (<= 95 chars each) if needs_clarification is true, otherwise []"],',
         '  "draft": {',
         '    "title": "Concise single-line issue title (<= 75 chars)",',
         '    "summary": "1-2 short, value-dense sentences describing the goal or bug.",',
@@ -336,20 +471,28 @@ def _build_turn_prompt(
         "  }",
         "}",
     ]
-
-    if force_draft:
-        parts.append("")
-        parts.append(
-            "IMPORTANT: The user chose to draft now. You MUST set \"needs_clarification\": false, "
-            "\"questions\": [], and produce the best concise draft from what you have."
-        )
-
     if has_images:
-        parts.append("- Attached screenshots are provided; inspect them and use what you see.")
+        parts.append("- Attached screenshots are provided; inspect them closely and incorporate what you see.")
+    if force_draft:
+        parts.append(
+            "- IMPORTANT: Finalize now. You MUST set \"needs_clarification\": false, \"questions\": [], "
+            "and produce the best concise draft from what you have."
+        )
+    return "\n".join(parts)
 
-    parts.append("")
-    parts.append(f"ISSUE TYPE: {kind_hint}")
-    parts.append(f"USER REQUEST:\n{raw_text.strip()}")
+
+def _build_user_turn_content(
+    raw_text: str,
+    *,
+    issue_type: str = "idea",
+    conversation_turns: Optional[Sequence[str]] = None,
+    current_draft: Optional[IssueDraft] = None,
+) -> str:
+    kind_hint = "Bug Report" if issue_type == "bug" else "Feature / Idea"
+    parts = [
+        f"ISSUE TYPE: {kind_hint}",
+        f"USER REQUEST:\n{raw_text.strip()}",
+    ]
 
     if current_draft is not None:
         snapshot = {
@@ -367,7 +510,7 @@ def _build_turn_prompt(
             if turn.strip()
         )
         if formatted:
-            parts.append(f"\nCONVERSATION SO FAR:\n{formatted}")
+            parts.append(f"\nUSER ANSWERS / FOLLOW-UPS:\n{formatted}")
 
     return "\n".join(parts)
 
@@ -375,8 +518,9 @@ def _build_turn_prompt(
 class IssueDrafter:
     """Uses the bot's ModelManager to clarify and draft concise, behavior-focused GitHub issues."""
 
-    def __init__(self, model_manager):
+    def __init__(self, model_manager, *, repo_root: Optional[Path] = None):
         self.model_manager = model_manager
+        self.repo_root = repo_root
 
     async def process_turn(
         self,
@@ -389,22 +533,32 @@ class IssueDrafter:
         force_draft: bool = False,
         guild_settings: Optional[dict] = None,
     ) -> IssueTurnResult:
-        """Runs one collaborative turn: returns either clarifying questions or a ready draft."""
+        """Runs one collaborative turn using live README product context and a clean maintainer system prompt."""
         img_list = [img for img in (images or []) if img.data and img.source != "mockup"]
-        prompt = _build_turn_prompt(
+        combined_query = " ".join([raw_text or "", *(conversation_turns or [])])
+        context_cap = VISION_CONTEXT_MAX_CHARS if img_list else DEFAULT_CONTEXT_MAX_CHARS
+        product_context = build_product_context(
+            combined_query,
+            max_chars=context_cap,
+            repo_root=self.repo_root,
+        )
+        system_instruction = _build_system_instruction(
+            product_context,
+            has_images=bool(img_list),
+            force_draft=force_draft,
+        )
+        user_content = _build_user_turn_content(
             raw_text,
             issue_type=issue_type,
             conversation_turns=conversation_turns,
             current_draft=current_draft,
-            has_images=bool(img_list),
-            force_draft=force_draft,
         )
 
-        contents: list = [prompt]
+        contents: list = [user_content]
         for img in img_list[:MAX_ISSUE_IMAGES]:
             contents.append({"mime_type": img.mime_type, "data": img.data})
 
-        # Preserve guild BYOK/tier settings while stripping server custom_prompt so JSON output stays valid
+        # Preserve guild BYOK/tier settings while overriding the Discord chatbot persona
         effective_settings = dict(guild_settings or {})
         effective_settings["custom_prompt"] = None
         effective_settings["llm_timeout"] = max(25, int(effective_settings.get("llm_timeout") or 25))
@@ -412,6 +566,7 @@ class IssueDrafter:
         response = await self.model_manager.execute(
             guild_settings=effective_settings,
             contents=contents,
+            system_instruction_override=system_instruction,
         )
         result = parse_turn_json(
             response.text or "",
