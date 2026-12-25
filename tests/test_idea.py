@@ -20,6 +20,7 @@ from cogs.issues import (
     IssueDraftView,
     IssueMenuView,
     IssueStartModal,
+    IssueTweakModal,
     Issues,
     MAX_COMMUNITY_REFINEMENTS,
     RejectPendingIssueButton,
@@ -638,7 +639,7 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(_extract_container_accent(menu_view))
         self.assertEqual(_extract_view_button_labels(menu_view), ["Feature / Idea", "Bug Report", "Cancel"])
 
-        # Clicking Feature / Idea sends modal
+        # Clicking Feature / Idea sends modal (including FileUpload when running discord.py >= 2.7)
         btn_inter = MagicMock()
         btn_inter.user = ctx.author
         btn_inter.response = MagicMock(send_modal=AsyncMock())
@@ -646,6 +647,10 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         btn_inter.response.send_modal.assert_awaited_once()
         modal = btn_inter.response.send_modal.call_args.args[0]
         self.assertIsInstance(modal, IssueStartModal)
+        if hasattr(discord.ui, "FileUpload"):
+            self.assertIsNotNone(modal.file_upload)
+            start_dict = modal.to_dict()
+            self.assertTrue(any(c.get("component", {}).get("type") == 19 for c in start_dict["components"]))
 
         # Submitting modal shows immediate Thinking card, then transitions to Stage 2 (Quick Questions)
         modal_inter = MagicMock()
@@ -900,24 +905,53 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Thinking", _extract_view_text(sent_msg.edit.call_args_list[0].kwargs["view"]))
         draft_view = sent_msg.edit.call_args_list[1].kwargs["view"]
         self.assertIsNone(_extract_container_accent(draft_view))
-        self.assertEqual(_extract_view_button_labels(draft_view), ["Post Issue", "Cancel"])
+        self.assertEqual(_extract_view_button_labels(draft_view), ["Post Issue", "Tweak Issue", "Cancel"])
         self.assertIn("Expected Behavior", _extract_view_text(draft_view))
 
-        # 3. Explicitly ask for a mockup via reply -> generates mockup & adds Remove Mockup button
-        mockup_reply = MagicMock()
-        mockup_reply.author = ctx.author
-        mockup_reply.author.bot = False
-        mockup_reply.channel = ctx.channel
-        mockup_reply.content = "generate a mockup for this"
-        mockup_reply.attachments = []
-        mockup_reply.reference = MagicMock(message_id=sent_msg.id)
-        mockup_reply.add_reaction = AsyncMock()
-        mockup_reply.remove_reaction = AsyncMock()
+        # 3. Clicking Tweak Issue opens IssueTweakModal (with FileUpload on discord.py >= 2.7)
+        tweak_btn_inter = MagicMock()
+        tweak_btn_inter.user = ctx.author
+        tweak_btn_inter.response = MagicMock(send_modal=AsyncMock())
+        await draft_view._on_tweak(tweak_btn_inter)
+        tweak_btn_inter.response.send_modal.assert_awaited_once()
+        tweak_modal = tweak_btn_inter.response.send_modal.call_args.args[0]
+        self.assertIsInstance(tweak_modal, IssueTweakModal)
+        if hasattr(discord.ui, "FileUpload"):
+            tweak_dict = tweak_modal.to_dict()
+            self.assertTrue(any(c.get("component", {}).get("type") == 19 for c in tweak_dict["components"]))
 
-        await cog.on_draft_reply(mockup_reply)
+        # 3b. Submit tweak modal asking for a mockup -> generates mockup & adds Remove Mockup button
+        tweak_submit_inter = MagicMock()
+        tweak_submit_inter.user = ctx.author
+        tweak_submit_inter.response = MagicMock(defer=AsyncMock())
+        tweak_submit_inter.followup = MagicMock(send=AsyncMock())
+        await cog._handle_tweak_modal(
+            tweak_submit_inter,
+            draft_view.session,
+            tweak_text="generate a mockup for this",
+            new_images=[],
+        )
         self.assertTrue(draft_view.session.has_mockup)
         updated_view = sent_msg.edit.call_args.kwargs["view"]
-        self.assertEqual(_extract_view_button_labels(updated_view), ["Post Issue", "Remove Mockup", "Cancel"])
+        self.assertEqual(
+            _extract_view_button_labels(updated_view),
+            ["Post Issue", "Tweak Issue", "Remove Mockup", "Cancel"],
+        )
+
+        # 3c. Screenshot-only tweak attaches image without spending AI tokens
+        calls_before = model_manager.execute.await_count
+        extra_shot = IssueImage(filename="extra.png", mime_type="image/png", data=b"\x89PNGextra")
+        await cog._handle_tweak_modal(
+            tweak_submit_inter,
+            draft_view.session,
+            tweak_text="",
+            new_images=[extra_shot],
+        )
+        self.assertEqual(model_manager.execute.await_count, calls_before)
+        self.assertEqual(len(draft_view.session.images), 3)
+
+        # Ensure upload_issue_assets handles 3 images (2 screenshots + 1 mockup)
+        gh_session.put_responses.append(FakeResponse(201, {"content": {"path": "assets/e.png"}}))
 
         # 4. Post issue to GitHub
         submit_interaction = MagicMock()
@@ -1028,7 +1062,7 @@ class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):
         # 1. Community user gets ready draft with clean minimal buttons
         await cog.idea.callback(cog, ctx, text="add a cool tool")
         draft_view = ctx.reply.call_args.kwargs["view"]
-        self.assertEqual(_extract_view_button_labels(draft_view), ["Submit for Review", "Cancel"])
+        self.assertEqual(_extract_view_button_labels(draft_view), ["Submit for Review", "Tweak Issue", "Cancel"])
 
         # 2. Immediate second command hits per-user cooldown
         with self.assertRaises(commands.CommandOnCooldown):
