@@ -77,6 +77,7 @@ Free history is 5 messages on `/ask` and 15 on chatbot mentions, not a 5–10 wi
 ### 1. `ModelManager`
 * Walks the hosted `pipeline` or the BYOK pair inside `asyncio.wait_for`, as described above.
 * Appends `custom_prompt` only when Premium or the BYOK quota short-circuit is true.
+* Supports an optional per-call `system_instruction_override` (scoped via `contextvars.ContextVar` inside `Model.query`) so internal tools like the issue drafter can bypass the default Discord chat persona without mutating shared model instances.
 * Requests up to `DEFAULT_MAX_OUTPUT_TOKENS` (2,048) completion tokens.
 
 ### 2. `ContextManager`
