@@ -26,6 +26,7 @@ from cogs.utils.github import (
     MAX_ASSET_BYTES,
     AssetUploadResult,
     GitHubIssue,
+    build_idea_title,
     create_github_issue,
     upload_issue_assets,
 )
@@ -275,7 +276,6 @@ class IssueStartModal(ui.Modal):
         self.menu_view = menu_view
 
         self.topic_input = ui.TextInput(
-            label="What's the idea or bug?",
             placeholder=(
                 "e.g. Quote card clips long messages"
                 if issue_type == "bug"
@@ -286,20 +286,19 @@ class IssueStartModal(ui.Modal):
             max_length=150,
         )
         self.details_input = ui.TextInput(
-            label="Intended behavior (optional)",
             placeholder="Briefly describe what should happen — I'll ask quick follow-ups if anything is unclear.",
             style=discord.TextStyle.paragraph,
             required=False,
             max_length=1000,
         )
-        self.add_item(self.topic_input)
-        self.add_item(self.details_input)
+        self.add_item(ui.Label(text="What's the idea or bug?", component=self.topic_input))
+        self.add_item(ui.Label(text="Intended behavior (optional)", component=self.details_input))
 
         self.file_upload = None
         remaining_slots = max(0, MAX_ISSUE_IMAGES - len(menu_view.initial_images))
         file_upload_cls = getattr(ui, "FileUpload", None)
         if file_upload_cls is not None and remaining_slots > 0:
-            self.file_upload = file_upload_cls(required=False, max_values=remaining_slots)
+            self.file_upload = file_upload_cls(required=False, min_values=0, max_values=remaining_slots)
             self.add_item(
                 ui.Label(
                     text="Screenshots (optional)",
@@ -365,25 +364,45 @@ class IssueAnswersModal(ui.Modal):
         await self.cog._handle_answers_modal(interaction, self.session, qa_pairs)
 
 
-class IssueTweakModal(ui.Modal):
-    """Modal launched from Tweak Issue to edit the draft and/or attach screenshots."""
+class IssueEditModal(ui.Modal):
+    """Modal launched from Edit Issue to directly edit draft fields and attach screenshots."""
 
     def __init__(self, cog: "Issues", session: IssueDraftSession):
-        super().__init__(title="Tweak Issue", timeout=300.0)
+        super().__init__(title="Edit Issue", timeout=300.0)
         self.cog = cog
         self.session = session
+        draft = session.draft
 
-        self.tweak_input = ui.TextInput(
+        self.title_input = ui.TextInput(
+            style=discord.TextStyle.short,
+            default=(draft.title or "")[:80],
+            placeholder="Concise issue title",
+            required=True,
+            max_length=80,
+        )
+        self.add_item(ui.Label(text="Title", component=self.title_input))
+
+        self.summary_input = ui.TextInput(
             style=discord.TextStyle.paragraph,
-            placeholder="Describe what to change, add, or remove (or ask for a visual mockup)…",
+            default=(draft.summary or "")[:600],
+            placeholder="Short 1-2 sentence summary of the goal or bug",
+            required=True,
+            max_length=600,
+        )
+        self.add_item(ui.Label(text="Summary", component=self.summary_input))
+
+        self.behavior_input = ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            default="\n".join(draft.expected_behavior or [])[:1500],
+            placeholder="One expected behavior bullet per line",
             required=False,
-            max_length=1000,
+            max_length=1500,
         )
         self.add_item(
             ui.Label(
-                text="What would you like to tweak?",
-                description="Leave blank if you are only attaching screenshots.",
-                component=self.tweak_input,
+                text="Expected Behavior (one per line)",
+                description="Optional bullet points describing what should happen.",
+                component=self.behavior_input,
             )
         )
 
@@ -392,31 +411,42 @@ class IssueTweakModal(ui.Modal):
         remaining_slots = max(0, MAX_ISSUE_IMAGES - existing_attachments)
         file_upload_cls = getattr(ui, "FileUpload", None)
         if file_upload_cls is not None and remaining_slots > 0:
-            self.file_upload = file_upload_cls(required=False, max_values=remaining_slots)
+            self.file_upload = file_upload_cls(required=False, min_values=0, max_values=remaining_slots)
             self.add_item(
                 ui.Label(
-                    text="Attach screenshots (optional)",
+                    text="Add screenshots (optional)",
                     description=f"Upload up to {remaining_slots} image{'s' if remaining_slots != 1 else ''} to include with the issue.",
                     component=self.file_upload,
                 )
             )
 
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        tweak_text = (self.tweak_input.value or "").strip()
-        uploaded_attachments = (
-            list(getattr(self.file_upload, "values", None) or [])
-            if self.file_upload is not None
-            else []
-        )
+    @staticmethod
+    def _parse_behavior_lines(raw: str) -> list[str]:
+        lines: list[str] = []
+        for line in (raw or "").splitlines():
+            cleaned = re.sub(r"^\s*(?:[-•*]|\d+\.)\s*", "", line).strip()
+            if cleaned:
+                lines.append(cleaned)
+        return lines[:6]
 
-        if not tweak_text and not uploaded_attachments:
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        new_title = build_idea_title((self.title_input.value or "").strip())
+        new_summary = (self.summary_input.value or "").strip()
+        new_behavior = self._parse_behavior_lines(self.behavior_input.value or "")
+
+        if not new_title or not new_summary:
             await interaction.response.send_message(
-                f"{Emojis.WARNING} Enter what you'd like to tweak or attach at least one screenshot.",
+                f"{Emojis.WARNING} Title and Summary cannot be empty.",
                 ephemeral=True,
             )
             return
 
         await interaction.response.defer()
+        uploaded_attachments = (
+            list(getattr(self.file_upload, "values", None) or [])
+            if self.file_upload is not None
+            else []
+        )
         existing_attachments = len([img for img in self.session.images if img.source != "mockup"])
         remaining_slots = max(0, MAX_ISSUE_IMAGES - existing_attachments)
         new_images = await _collect_attachments_images(
@@ -424,17 +454,11 @@ class IssueTweakModal(ui.Modal):
             remaining_slots=remaining_slots,
         )
 
-        if not tweak_text and not new_images:
-            await interaction.followup.send(
-                f"{Emojis.WARNING} Only image files (PNG, JPG, WebP, GIF up to 4 MB) can be attached.",
-                ephemeral=True,
-            )
-            return
-
-        await self.cog._handle_tweak_modal(
-            interaction,
+        await self.cog._handle_edit_modal(
             self.session,
-            tweak_text=tweak_text,
+            title=new_title,
+            summary=new_summary,
+            expected_behavior=new_behavior,
             new_images=new_images,
         )
 
@@ -645,14 +669,9 @@ class IssueDraftView(ui.LayoutView):
             container.add_item(ui.MediaGallery(*(discord.MediaGalleryItem(media=f) for f in self.files)))
 
         if self.session.is_owner:
-            hint = "Click Tweak Issue to refine or attach screenshots, or Post Issue to publish."
+            hint = "Click Edit Issue to adjust text or attach screenshots, or Post Issue to publish."
         else:
-            remaining = max(0, MAX_COMMUNITY_REFINEMENTS - self.session.refinement_count)
-            hint = (
-                f"Click Tweak Issue to refine or attach screenshots ({remaining} left), or Submit for Review."
-                if remaining > 0
-                else "Ready to ship — click Submit for Review or Cancel."
-            )
+            hint = "Click Edit Issue to adjust text or attach screenshots, or Submit for Review."
         container.add_item(ui.TextDisplay(f"-# {hint}"))
         container.add_item(ui.Separator())
 
@@ -667,14 +686,13 @@ class IssueDraftView(ui.LayoutView):
         submit_btn.callback = self._on_submit
         row.add_item(submit_btn)
 
-        can_tweak = self.session.is_owner or self.session.refinement_count < MAX_COMMUNITY_REFINEMENTS
-        tweak_btn = ui.Button(
-            label="Tweak Issue",
+        edit_btn = ui.Button(
+            label="Edit Issue",
             style=discord.ButtonStyle.primary,
-            disabled=disabled or not can_tweak,
+            disabled=disabled,
         )
-        tweak_btn.callback = self._on_tweak
-        row.add_item(tweak_btn)
+        edit_btn.callback = self._on_edit
+        row.add_item(edit_btn)
 
         if self.session.has_mockup:
             remove_mockup_btn = ui.Button(
@@ -766,14 +784,8 @@ class IssueDraftView(ui.LayoutView):
             return
         await interaction.response.send_modal(IssueAnswersModal(self.cog, self.session))
 
-    async def _on_tweak(self, interaction: discord.Interaction) -> None:
-        if not self.session.is_owner and self.session.refinement_count >= MAX_COMMUNITY_REFINEMENTS:
-            await interaction.response.send_message(
-                f"{Emojis.WARNING} You've reached the {MAX_COMMUNITY_REFINEMENTS}-round refinement limit for this draft.",
-                ephemeral=True,
-            )
-            return
-        await interaction.response.send_modal(IssueTweakModal(self.cog, self.session))
+    async def _on_edit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(IssueEditModal(self.cog, self.session))
 
     async def _on_submit(self, interaction: discord.Interaction) -> None:
         self.session.busy = True
@@ -1370,109 +1382,37 @@ class Issues(commands.Cog):
         else:
             session.images = attachments
 
-    async def _handle_tweak_modal(
+    async def _handle_edit_modal(
         self,
-        interaction: discord.Interaction,
         session: IssueDraftSession,
         *,
-        tweak_text: str,
+        title: str,
+        summary: str,
+        expected_behavior: list[str],
         new_images: list[IssueImage],
     ) -> None:
         if session.closed or session.busy:
             return
-        if not session.is_owner and session.refinement_count >= MAX_COMMUNITY_REFINEMENTS:
-            await interaction.followup.send(
-                f"{Emojis.WARNING} You've reached the {MAX_COMMUNITY_REFINEMENTS}-round refinement limit for this draft.",
-                ephemeral=True,
+
+        session.draft.title = build_idea_title(title)
+        session.draft.summary = summary.strip()
+        session.draft.expected_behavior = expected_behavior
+        self._merge_session_images(session, new_images)
+
+        if new_images:
+            session.status_notice = (
+                f"Saved edits and attached {len(new_images)} "
+                f"screenshot{'s' if len(new_images) != 1 else ''}."
             )
-            return
-
-        # Fast path: only attaching screenshots with no text edits needs no AI tokens
-        if new_images and not tweak_text:
-            self._merge_session_images(session, new_images)
-            session.status_notice = f"Attached {len(new_images)} screenshot{'s' if len(new_images) != 1 else ''} to the draft."
-            if session.message is not None and not session.closed:
-                updated = IssueDraftView(self, session)
-                await session.message.edit(view=updated, attachments=updated.files)
-            return
-
-        is_mockup = is_mockup_request(tweak_text)
-        try:
-            await self._enforce_guild_ai_quota(session.guild_id, is_image=is_mockup)
-        except AIQuotaReachedError as exc:
-            from cogs.errors import build_quota_card
-
-            await interaction.followup.send(view=build_quota_card(exc), ephemeral=True)
-            return
-
-        session.busy = True
-        if session.message is not None:
-            try:
-                await session.message.edit(
-                    view=_build_loading_view(
-                        "Generating mockup…" if is_mockup else "Updating draft…",
-                        "Creating a visual mockup for your draft."
-                        if is_mockup
-                        else "Applying your tweaks to the issue draft.",
-                    ),
-                    attachments=[],
-                )
-            except Exception:
-                pass
-
-        try:
-            self._merge_session_images(session, new_images)
-            drafter = self._get_drafter()
-
-            if is_mockup:
-                mockup = await drafter.generate_mockup(session.draft)
-                if mockup:
-                    await self._record_guild_ai_usage(session.guild_id, is_image=True)
-                    non_mockups = [img for img in session.images if img.source != "mockup"]
-                    if len(non_mockups) >= MAX_ISSUE_IMAGES:
-                        non_mockups = non_mockups[: MAX_ISSUE_IMAGES - 1]
-                    session.images = non_mockups + [mockup]
-                    session.refinement_count += 1
-                    session.status_notice = "Attached an AI mockup — click Remove Mockup if you don't want it."
-                else:
-                    session.status_notice = "Could not generate a mockup right now."
-            else:
-                session.conversation_turns.append(tweak_text)
-                result = await drafter.process_turn(
-                    session.raw_text,
-                    issue_type=session.issue_type,
-                    images=session.images,
-                    conversation_turns=session.conversation_turns,
-                    current_draft=session.draft,
-                    force_draft=True,
-                    guild_settings=self._get_guild_settings(session.guild_id),
-                )
-                await self._record_guild_ai_usage(
-                    session.guild_id,
-                    input_tokens=result.input_tokens,
-                    output_tokens=result.output_tokens,
-                    is_image=False,
-                )
-                session.draft = result.draft
-                session.stage = "draft"
-                session.questions = []
-                session.refinement_count += 1
-                session.status_notice = "Updated draft from your tweak."
-        except AIError as exc:
-            logger.warning("Issue tweak modal failed: %s", exc)
-            session.status_notice = f"Could not update right now ({exc}); kept previous draft."
-        except Exception as exc:
-            logger.error("Unexpected error handling issue tweak modal: %s", exc, exc_info=True)
-            session.status_notice = "Unexpected error while updating — kept previous draft."
-        finally:
-            session.busy = False
+        else:
+            session.status_notice = "Saved your edits."
 
         if session.message is not None and not session.closed:
             updated = IssueDraftView(self, session)
             try:
                 await session.message.edit(view=updated, attachments=updated.files)
             except Exception as exc:
-                logger.warning("Failed to update issue card after tweak modal: %s", exc)
+                logger.warning("Failed to update issue card after edit modal: %s", exc)
 
     async def _handle_owner_decision(
         self,
