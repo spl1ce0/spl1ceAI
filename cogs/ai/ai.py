@@ -27,8 +27,10 @@ from cogs.utils.constants import Emojis, DefaultSettings
 from .math_renderer import MathSegment, render_math_segments
 from .context import (
     MAX_CONTEXT_TOKENS, REQUEST_OVERHEAD_TOKENS, MAX_ATTACHMENTS,
-    MAX_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, MAX_TOTAL_ATTACHMENT_BYTES,
-    estimate_tokens, fit_prompt, limit_contents,
+    MAX_ATTACHMENT_BYTES, MAX_AUDIO_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES,
+    MAX_TOTAL_ATTACHMENT_BYTES, MAX_AUDIO_DURATION_SECONDS,
+    estimate_tokens, estimate_audio_tokens, fit_prompt, limit_contents,
+    is_audio_item, inspect_mp3,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,7 +58,8 @@ class AIResponse:
         failover_occurred: bool = False,
         failover_reason: str = None,
         estimated_cost: float = 0.0,
-        display_name: str = None
+        display_name: str = None,
+        audio_unsupported: bool = False
     ):
         self.text = text
         self.usage_metadata = AIUsage(prompt_tokens, completion_tokens)
@@ -68,6 +71,7 @@ class AIResponse:
         self.failover_occurred = failover_occurred
         self.failover_reason = failover_reason
         self.estimated_cost = estimated_cost
+        self.audio_unsupported = audio_unsupported
 
 class Model(ABC):
     """Represents a specific configured LLM (e.g. 'gpt-5-mini')."""
@@ -77,6 +81,7 @@ class Model(ABC):
         self.provider = config["provider"]
         self.model_id = config["model_id"]
         self.supports_vision = config.get("supports_vision", False)
+        self.supports_audio = config.get("supports_audio", False)
         self.supports_search = config.get("supports_search", False)
         self.supports_image_gen = config.get("supports_image_gen", False)
         self.display_name = config.get("name", name)
@@ -126,6 +131,18 @@ class Model(ABC):
         pass
 
 
+    def _filter_media_contents(self, contents: list) -> list:
+        filtered = []
+        for item in contents:
+            if isinstance(item, str):
+                filtered.append(item)
+            elif is_audio_item(item):
+                if self.supports_audio:
+                    filtered.append(item)
+            elif self.supports_vision:
+                filtered.append(item)
+        return filtered
+
     async def query(
         self,
         contents: list,
@@ -140,13 +157,20 @@ class Model(ABC):
             if system_instruction_override is not None
             else None
         )
+        audio_dropped = False
         try:
             # Reserve system instructions and request framing on every provider attempt.
             instruction_tokens = estimate_tokens(self._get_system_instructions(custom_prompt))
             budget = MAX_CONTEXT_TOKENS - REQUEST_OVERHEAD_TOKENS - instruction_tokens
             if budget <= 0:
                 raise AIConfigurationError("System instructions exceed the context token limit. Shorten the server custom prompt.")
-            query_contents = contents if self.supports_vision else [item for item in contents if isinstance(item, str)]
+            audio_dropped = (not self.supports_audio) and any(is_audio_item(item) for item in contents)
+            query_contents = self._filter_media_contents(contents)
+            if audio_dropped:
+                query_contents.insert(
+                    0,
+                    f"[Audio attachment omitted: {self.display_name} does not support audio input]\n",
+                )
             query_contents = limit_contents(query_contents, budget)
             response = await self._execute_query(query_contents, timeout, custom_prompt=custom_prompt, custom_key=custom_key)
         finally:
@@ -155,6 +179,7 @@ class Model(ABC):
         response.model_name = self.name
         response.display_name = self.display_name
         response.provider = self.provider
+        response.audio_unsupported = audio_dropped
         
         # 2. Check for image generation tags
         if response.text:
@@ -245,11 +270,8 @@ class GeminiModel(Model):
         if not client:
             raise AIConfigurationError("Gemini client is not configured/available.")
             
-        # 1. Filter vision
-        if not self.supports_vision:
-            query_contents = [item for item in contents if isinstance(item, str)]
-        else:
-            query_contents = contents
+        # 1. Filter vision / audio based on model capabilities
+        query_contents = self._filter_media_contents(contents)
 
         # 2. Search grounding
         config_tools = None
@@ -266,8 +288,9 @@ class GeminiModel(Model):
             gemini_contents = []
             for item in query_contents:
                 if isinstance(item, dict) and "data" in item:
+                    default_mime = "audio/mpeg" if is_audio_item(item) else "image/jpeg"
                     gemini_contents.append(
-                        types.Part.from_bytes(data=item["data"], mime_type=item.get("mime_type", "image/jpeg"))
+                        types.Part.from_bytes(data=item["data"], mime_type=item.get("mime_type", default_mime))
                     )
                 else:
                     gemini_contents.append(item)
@@ -331,6 +354,8 @@ class OpenAIModel(Model):
                 if item and item.strip():
                     text_type = "input_text" if is_responses_api else "text"
                     openai_contents.append({"type": text_type, "text": item})
+            elif is_audio_item(item):
+                continue
             elif hasattr(item, 'inline_data') and item.inline_data:
                 img_base64 = base64.b64encode(item.inline_data.data).decode('utf-8')
                 mime_type = item.inline_data.mime_type
@@ -377,10 +402,7 @@ class OpenAIModel(Model):
         if not client:
             raise AIConfigurationError("OpenAI client is not configured/available.")
 
-        if not self.supports_vision:
-            query_contents = [item for item in contents if isinstance(item, str)]
-        else:
-            query_contents = contents
+        query_contents = self._filter_media_contents(contents)
 
         try:
             # Use Responses API if web search is enabled and supported by the SDK version
@@ -473,6 +495,8 @@ class AnthropicModel(Model):
             if isinstance(item, str):
                 if item and item.strip():
                     anthropic_contents.append({"type": "text", "text": item})
+            elif is_audio_item(item):
+                continue
             elif hasattr(item, 'inline_data') and item.inline_data:
                 img_base64 = base64.b64encode(item.inline_data.data).decode('utf-8')
                 mime_type = item.inline_data.mime_type
@@ -511,10 +535,7 @@ class AnthropicModel(Model):
         if not client:
             raise AIConfigurationError("Anthropic client is not configured/available.")
 
-        if not self.supports_vision:
-            query_contents = [item for item in contents if isinstance(item, str)]
-        else:
-            query_contents = contents
+        query_contents = self._filter_media_contents(contents)
 
         try:
             messages = self._convert_prompt(query_contents)
@@ -571,6 +592,8 @@ class GrokModel(Model):
             if isinstance(item, str):
                 if item and item.strip():
                     user_contents.append({"type": "text", "text": item})
+            elif is_audio_item(item):
+                continue
             elif hasattr(item, "inline_data") and item.inline_data:
                 img_base64 = base64.b64encode(item.inline_data.data).decode("utf-8")
                 mime_type = item.inline_data.mime_type
@@ -590,10 +613,7 @@ class GrokModel(Model):
         return user_contents
 
     async def _execute_query(self, contents: list, timeout: float = 15.0, custom_prompt: typing.Optional[str] = None, custom_key: typing.Optional[str] = None) -> AIResponse:
-        if not self.supports_vision:
-            query_contents = [item for item in contents if isinstance(item, str)]
-        else:
-            query_contents = contents
+        query_contents = self._filter_media_contents(contents)
 
         if custom_key:
             import openai
@@ -644,6 +664,8 @@ class GrokModel(Model):
             for item in query_contents:
                 if isinstance(item, str):
                     user_args.append(item)
+                elif is_audio_item(item):
+                    continue
                 elif isinstance(item, dict) and "data" in item:
                     img_base64 = base64.b64encode(item["data"]).decode('utf-8')
                     mime_type = item.get("mime_type", "image/jpeg")
@@ -720,7 +742,7 @@ class DeepSeekModel(OpenAIModel):
         if not client:
             raise AIConfigurationError("DeepSeek client is not configured/available.")
         
-        query_contents = contents if self.supports_vision else [item for item in contents if isinstance(item, str)]
+        query_contents = self._filter_media_contents(contents)
         try:
             messages = self._convert_prompt(query_contents, is_responses_api=False, custom_prompt=custom_prompt)
             response = await client.chat.completions.create(
@@ -766,7 +788,7 @@ class GLMModel(OpenAIModel):
         if not client:
             raise AIConfigurationError("GLM client is not configured/available.")
         
-        query_contents = contents if self.supports_vision else [item for item in contents if isinstance(item, str)]
+        query_contents = self._filter_media_contents(contents)
         try:
             messages = self._convert_prompt(query_contents, is_responses_api=False, custom_prompt=custom_prompt)
             response = await client.chat.completions.create(
@@ -946,6 +968,8 @@ class ModelManager:
                 custom_key = guild_settings.get(custom_key_col) if (has_byok and custom_key_col) else None
 
                 actual_timeout = timeout + 90.0 if model.supports_image_gen else timeout
+                if model.supports_audio and any(is_audio_item(item) for item in contents):
+                    actual_timeout = max(actual_timeout, timeout + 45.0)
                 logger.info(f"Attempting response using model: {name} (timeout: {actual_timeout}s, byok={'yes' if custom_key else 'no'})")
                 response = await asyncio.wait_for(
                     model.query(
@@ -981,15 +1005,20 @@ class ContextManager:
     """Formats chat transcripts and extracts file attachments as raw bytes."""
     HISTORY_ATTACHMENT_LIMIT = 3
     _IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.bmp')
+    _AUDIO_EXTENSIONS = ('.mp3',)
+    _AUDIO_MIME_ALIASES = frozenset({'audio/mpeg', 'audio/mp3', 'audio/x-mp3', 'audio/mpeg3', 'audio/x-mpeg-3'})
     VISION_DISABLED_CONTEXT_NOTE = "[Image attachment omitted: vision is disabled on this server's Free plan]\n"
+    AUDIO_DISABLED_CONTEXT_NOTE = "[Audio attachment omitted: audio input is disabled on this server's Free plan]\n"
 
-    @staticmethod
-    def _normalize_mime_type(content_type: typing.Optional[str]) -> str:
+    @classmethod
+    def _normalize_mime_type(cls, content_type: typing.Optional[str]) -> str:
         if not content_type:
             return ""
         mime = content_type.split(";", 1)[0].strip().lower()
         if mime == "image/jpg":
             return "image/jpeg"
+        if mime in cls._AUDIO_MIME_ALIASES:
+            return "audio/mpeg"
         return mime
 
     @classmethod
@@ -1001,6 +1030,20 @@ class ContextManager:
             return False
         filename = (getattr(attachment, "filename", "") or "").lower()
         return filename.endswith(cls._IMAGE_EXTENSIONS)
+
+    @classmethod
+    def _is_audio(cls, attachment: discord.Attachment) -> bool:
+        mime = cls._normalize_mime_type(getattr(attachment, "content_type", None))
+        if mime == "audio/mpeg":
+            return True
+        if mime and mime != "application/octet-stream":
+            return False
+        filename = (getattr(attachment, "filename", "") or "").lower()
+        return filename.endswith(cls._AUDIO_EXTENSIONS)
+
+    @classmethod
+    def _get_audio_mime_type(cls, attachment: discord.Attachment) -> str:
+        return "audio/mpeg"
 
     @staticmethod
     def _is_text_file(attachment: discord.Attachment) -> bool:
@@ -1097,6 +1140,8 @@ class ContextManager:
                 for att in message.attachments:
                     if cls._is_image(att):
                         att_types.append("[Image Attachment]")
+                    elif cls._is_audio(att):
+                        att_types.append(f"[Audio Attachment: {att.filename}]")
                     else:
                         att_types.append(f"[{att.filename}]")
                 attachments_str = " " + " ".join(att_types)
@@ -1119,15 +1164,20 @@ class ContextManager:
 
     @classmethod
     async def prepare_contents(
-        cls, 
-        message: discord.Message, 
-        history: list, 
-        prompt: str, 
-        slash_attachments: list = None, 
-        enable_vision: bool = True, 
+        cls,
+        message: discord.Message,
+        history: list,
+        prompt: str,
+        slash_attachments: list = None,
+        enable_vision: bool = True,
+        enable_audio: typing.Optional[bool] = None,
         bot_user: typing.Optional[typing.Union[discord.User, discord.ClientUser]] = None,
-        guild: typing.Optional[discord.Guild] = None
+        guild: typing.Optional[discord.Guild] = None,
+        audio_warnings: typing.Optional[list] = None,
     ) -> list:
+        if enable_audio is None:
+            enable_audio = enable_vision
+
         contents = []
         processed_ids = set()
         
@@ -1155,8 +1205,8 @@ class ContextManager:
                 ref_msg = None
                 logger.error(f"Failed to resolve reply reference: {e}")
                 
-        # Add attachments from recent history (only if vision enabled)
-        if enable_vision:
+        # Add attachments from recent history (when vision or audio is enabled)
+        if enable_vision or enable_audio:
             recent_history = history[-cls.HISTORY_ATTACHMENT_LIMIT:] if history else []
             for h_msg in recent_history:
                 if h_msg.attachments:
@@ -1165,6 +1215,7 @@ class ContextManager:
         # 2. Filter and de-duplicate attachments by ID, then download concurrently
         unique_attachments = []
         skipped_vision_image = False
+        skipped_audio_file = False
         for is_direct, att in attachments_to_read:
             att_id = getattr(att, "id", None)
             if att_id:
@@ -1178,27 +1229,56 @@ class ContextManager:
                     unique_attachments.append(("image", is_direct, att))
                 elif is_direct:
                     skipped_vision_image = True
-            # Case B: Text / Code attachment (.py, .txt, .json, etc.)
+            # Case B: MP3 audio attachment (only process if audio is enabled)
+            elif cls._is_audio(att):
+                if enable_audio:
+                    unique_attachments.append(("audio", is_direct, att))
+                elif is_direct:
+                    skipped_audio_file = True
+            # Case C: Text / Code attachment (.py, .txt, .json, etc.)
             elif cls._is_text_file(att):
                 unique_attachments.append(("text", is_direct, att))
 
         if skipped_vision_image:
             contents.append(cls.VISION_DISABLED_CONTEXT_NOTE)
+        if skipped_audio_file:
+            contents.append(cls.AUDIO_DISABLED_CONTEXT_NOTE)
 
         selected_attachments = []
         download_bytes = 0
         for kind, is_direct, att in unique_attachments:
             size = getattr(att, "size", 0)
             size = size if isinstance(size, int) and size >= 0 else 0
-            file_limit = MAX_ATTACHMENT_BYTES if kind == "image" else MAX_TEXT_ATTACHMENT_BYTES
+            if kind == "image":
+                file_limit = MAX_ATTACHMENT_BYTES
+            elif kind == "audio":
+                file_limit = MAX_AUDIO_ATTACHMENT_BYTES
+            else:
+                file_limit = MAX_TEXT_ATTACHMENT_BYTES
             if (len(selected_attachments) >= MAX_ATTACHMENTS or size > file_limit
                     or download_bytes + size > MAX_TOTAL_ATTACHMENT_BYTES):
-                contents.append(f"[Attachment skipped: {att.filename} exceeds attachment limits]\n")
+                if kind == "audio":
+                    if size > file_limit:
+                        limit_mb = file_limit // (1024 * 1024)
+                        contents.append(f"[Audio attachment skipped: {att.filename} exceeds the {limit_mb} MB limit]\n")
+                        if is_direct and audio_warnings is not None:
+                            audio_warnings.append(f"Skipped `{att.filename}`: exceeds the {limit_mb} MB MP3 limit.")
+                    elif download_bytes + size > MAX_TOTAL_ATTACHMENT_BYTES:
+                        total_mb = MAX_TOTAL_ATTACHMENT_BYTES // (1024 * 1024)
+                        contents.append(f"[Audio attachment skipped: {att.filename} exceeds the {total_mb} MB total attachment limit]\n")
+                        if is_direct and audio_warnings is not None:
+                            audio_warnings.append(f"Skipped `{att.filename}`: exceeds the {total_mb} MB total attachment limit.")
+                    else:
+                        contents.append(f"[Audio attachment skipped: {att.filename} exceeds the {MAX_ATTACHMENTS}-file limit]\n")
+                        if is_direct and audio_warnings is not None:
+                            audio_warnings.append(f"Skipped `{att.filename}`: exceeds the {MAX_ATTACHMENTS}-attachment limit.")
+                else:
+                    contents.append(f"[Attachment skipped: {att.filename} exceeds attachment limits]\n")
                 continue
             selected_attachments.append((kind, is_direct, att))
             download_bytes += size
 
-        async def _read_attachment(kind: str, att: discord.Attachment):
+        async def _read_attachment(kind: str, is_direct: bool, att: discord.Attachment):
             if kind == "image":
                 try:
                     img_bytes = await att.read()
@@ -1206,6 +1286,47 @@ class ContextManager:
                 except Exception as e:
                     logger.error(f"Failed to read image attachment {att.filename}: {e}")
                     return None
+            if kind == "audio":
+                try:
+                    audio_bytes = await att.read()
+                except Exception as e:
+                    logger.error(f"Failed to read audio attachment {att.filename}: {e}")
+                    if is_direct and audio_warnings is not None:
+                        audio_warnings.append(f"Couldn't download `{att.filename}` from Discord.")
+                    return f"[Audio attachment failed: could not download {att.filename}]\n"
+
+                if len(audio_bytes) > MAX_AUDIO_ATTACHMENT_BYTES:
+                    limit_mb = MAX_AUDIO_ATTACHMENT_BYTES // (1024 * 1024)
+                    if is_direct and audio_warnings is not None:
+                        audio_warnings.append(f"Skipped `{att.filename}`: exceeds the {limit_mb} MB MP3 limit.")
+                    return f"[Audio attachment skipped: {att.filename} exceeds the {limit_mb} MB limit]\n"
+
+                try:
+                    mp3_info = inspect_mp3(audio_bytes)
+                except ValueError as e:
+                    logger.warning(f"Invalid MP3 attachment {att.filename}: {e}")
+                    if is_direct and audio_warnings is not None:
+                        audio_warnings.append(f"Couldn't process `{att.filename}`: file appears corrupted or is not a valid MP3.")
+                    return f"[Audio attachment unreadable: {att.filename} is corrupted or not a valid MP3]\n"
+
+                if mp3_info.duration_seconds > MAX_AUDIO_DURATION_SECONDS:
+                    mins = int(mp3_info.duration_seconds // 60)
+                    secs = int(mp3_info.duration_seconds % 60)
+                    max_mins = MAX_AUDIO_DURATION_SECONDS // 60
+                    if is_direct and audio_warnings is not None:
+                        audio_warnings.append(
+                            f"Skipped `{att.filename}`: audio is too long (~{mins}m {secs:02d}s; max {max_mins} minutes)."
+                        )
+                    return f"[Audio attachment skipped: {att.filename} exceeds the {max_mins}-minute duration limit]\n"
+
+                return {
+                    "type": "audio",
+                    "data": audio_bytes,
+                    "mime_type": cls._get_audio_mime_type(att),
+                    "filename": att.filename,
+                    "duration_seconds": mp3_info.duration_seconds,
+                    "estimated_tokens": estimate_audio_tokens(mp3_info.duration_seconds),
+                }
             try:
                 file_bytes = await att.read()
                 file_text = file_bytes.decode('utf-8', errors='ignore')
@@ -1219,16 +1340,19 @@ class ContextManager:
                 logger.error(f"Failed to read text attachment {att.filename}: {e}")
                 return None
 
-        priority_image_count = 0
+        priority_media_count = 0
+        direct_audio_items = []
         if selected_attachments:
             downloaded = await asyncio.gather(
-                *(_read_attachment(kind, att) for kind, _, att in selected_attachments)
+                *(_read_attachment(kind, is_direct, att) for kind, is_direct, att in selected_attachments)
             )
-            for (kind, is_direct, _), item in zip(selected_attachments, downloaded):
+            for (kind, is_direct, att), item in zip(selected_attachments, downloaded):
                 if item is not None:
                     contents.append(item)
-                    if kind == "image" and is_direct:
-                        priority_image_count += 1
+                    if isinstance(item, dict) and is_direct:
+                        priority_media_count += 1
+                        if kind == "audio":
+                            direct_audio_items.append((item, att.filename))
 
         guild_obj = guild or (getattr(message, "guild", None) if message else None)
         # The explicit reply target is relevant even outside the recent-history window.
@@ -1247,7 +1371,13 @@ class ContextManager:
         ]
         full_prompt = fit_prompt(prompt, [line for line in history_lines if line], MAX_CONTEXT_TOKENS)
         contents.append(full_prompt)
-        return limit_contents(contents, MAX_CONTEXT_TOKENS, priority_image_count=priority_image_count)
+        limited = limit_contents(contents, MAX_CONTEXT_TOKENS, priority_image_count=priority_media_count)
+        if audio_warnings is not None and direct_audio_items:
+            kept_ids = {id(item) for item in limited if isinstance(item, dict)}
+            for audio_item, fname in direct_audio_items:
+                if id(audio_item) not in kept_ids:
+                    audio_warnings.append(f"Omitted `{fname}`: exceeded the context token limit.")
+        return limited
 
 class ResponseHandler:
     """Manages output formatting, character limit enforcement, and Discord reply delivery."""

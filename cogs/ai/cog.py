@@ -446,10 +446,33 @@ class AI(commands.Cog):
         await self.response_orchestrator.orchestrate_reply(ctx, response)
 
 
+    @staticmethod
+    def _append_attachment_notices(
+        response,
+        *,
+        vision_skipped: bool = False,
+        audio_skipped: bool = False,
+        audio_warnings: typing.Optional[list] = None,
+    ) -> None:
+        if not response.text or "[IGNORE]" in response.text:
+            return
+        notes = []
+        if vision_skipped:
+            notes.append("-# 👁️ **Vision is disabled on the Free plan** — upgrade to Premium or enable BYOK to let the AI see images.")
+        if audio_skipped:
+            notes.append("-# 🎵 **Audio input is disabled on the Free plan** — upgrade to Premium or enable BYOK to let the AI listen to MP3 files.")
+        if getattr(response, "audio_unsupported", False):
+            model_label = getattr(response, "display_name", None) or getattr(response, "model_name", None) or "this model"
+            notes.append(f"-# 🎵 **Audio input isn't supported by {model_label}** — switch to a Gemini model to analyze MP3 files.")
+        for warning in (audio_warnings or []):
+            notes.append(f"-# ⚠️ {warning}")
+        if notes:
+            response.text = f"{response.text}\n" + "\n".join(notes)
+
     @commands.hybrid_command(name="ask", aliases=["llm", "ai"])
     @commands.guild_only()
-    async def ask(self, ctx, question: str, image: typing.Optional[discord.Attachment] = None):
-        """Asks the AI a question. Optionally attach an image."""
+    async def ask(self, ctx, question: str, attachment: typing.Optional[discord.Attachment] = None):
+        """Asks the AI a question. Optionally attach an image, MP3 audio, or text file."""
         allowed, reason, usage = await self.check_quota(ctx.guild.id if ctx.guild else None)
         if not allowed:
             raise AIQuotaReachedError(message=reason, reset_ts=usage.get("next_reset_ts"))
@@ -464,12 +487,13 @@ class AI(commands.Cog):
         # Context limits: Free = 5 msgs, Paid/BYOK = 30 msgs
         history_limit = 30 if is_paid_or_byok else 5
         enable_vision = is_paid_or_byok
+        enable_audio = is_paid_or_byok
 
         message_list = await self._get_chat_history(ctx, ctx.channel.id, history_limit)
         message_list.reverse()
         
         msg = ctx.message if hasattr(ctx, 'message') else None
-        slash_attachments = [image] if image else None
+        slash_attachments = [attachment] if attachment else None
         
         # Resolve server user name (server nickname / server display name)
         author = ctx.author
@@ -477,22 +501,32 @@ class AI(commands.Cog):
             author = ctx.guild.get_member(author.id) or author
         user_name = getattr(author, "display_name", str(author))
 
+        audio_warnings = []
         contents = await ContextManager.prepare_contents(
             msg,
             message_list,
             f"Reply to the user's question from {user_name}: {question}",
             slash_attachments=slash_attachments,
             enable_vision=enable_vision,
+            enable_audio=enable_audio,
             bot_user=self.bot.user,
-            guild=ctx.guild
+            guild=ctx.guild,
+            audio_warnings=audio_warnings,
         )
 
+        direct_attachments = (slash_attachments or []) + list(getattr(msg, "attachments", None) or [])
         vision_skipped = (not enable_vision) and (
-            any(ContextManager._is_image(a) for a in (slash_attachments or []))
-            or any(ContextManager._is_image(a) for a in (getattr(msg, "attachments", None) or []))
+            any(ContextManager._is_image(a) for a in direct_attachments)
             or any(item == ContextManager.VISION_DISABLED_CONTEXT_NOTE for item in contents)
         )
-        logger.info(f"ask command trigger: contents contains {len(contents)} items (vision={enable_vision}, history={len(message_list)})")
+        audio_skipped = (not enable_audio) and (
+            any(ContextManager._is_audio(a) for a in direct_attachments)
+            or any(item == ContextManager.AUDIO_DISABLED_CONTEXT_NOTE for item in contents)
+        )
+        logger.info(
+            f"ask command trigger: contents contains {len(contents)} items "
+            f"(vision={enable_vision}, audio={enable_audio}, history={len(message_list)})"
+        )
 
         async def _check_img_quota():
             if not ctx.guild:
@@ -512,6 +546,13 @@ class AI(commands.Cog):
         response.latency_ms = latency_ms
         await self.update_usage(response, guild_id=ctx.guild.id if ctx.guild else None, channel_id=ctx.channel.id)
 
+        if any(ContextManager._is_audio(a) for a in direct_attachments):
+            ask_trigger_type = "ask_audio"
+        elif any(ContextManager._is_image(a) for a in direct_attachments):
+            ask_trigger_type = "ask_vision"
+        else:
+            ask_trigger_type = "ask"
+
         try:
             in_tokens = response.usage_metadata.prompt_token_count if hasattr(response, 'usage_metadata') and response.usage_metadata else 0
             out_tokens = response.usage_metadata.candidates_token_count if hasattr(response, 'usage_metadata') and response.usage_metadata else 0
@@ -527,7 +568,7 @@ class AI(commands.Cog):
                 latency_ms=latency_ms,
                 context_messages_count=len(message_list),
                 finish_reason="STOP",
-                trigger_type="ask_vision" if image else "ask",
+                trigger_type=ask_trigger_type,
                 prompt_chars=len(question or ""),
                 response_chars=len(response.text or ""),
                 failover_occurred=getattr(response, "failover_occurred", False),
@@ -537,8 +578,12 @@ class AI(commands.Cog):
         except Exception as log_err:
             logger.error(f"Failed to log AI transaction telemetry: {log_err}")
 
-        if vision_skipped and response.text and "[IGNORE]" not in response.text:
-            response.text = f"{response.text}\n-# 👁️ **Vision is disabled on the Free plan** — upgrade to Premium or enable BYOK to let the AI see images."
+        self._append_attachment_notices(
+            response,
+            vision_skipped=vision_skipped,
+            audio_skipped=audio_skipped,
+            audio_warnings=audio_warnings,
+        )
 
         await self.response_orchestrator.orchestrate_reply(ctx, response)
 
@@ -671,6 +716,7 @@ class AI(commands.Cog):
                 # Context limits: Free = 15 msgs, Paid/BYOK = 30 msgs
                 history_limit = 30 if is_paid_or_byok else 15
                 enable_vision = is_paid_or_byok
+                enable_audio = is_paid_or_byok
 
                 ctx = await self.bot.get_context(message)
                 message_list = await self._get_chat_history(ctx, message.channel.id, history_limit)
@@ -683,20 +729,31 @@ class AI(commands.Cog):
                 user_name = getattr(author, "display_name", str(author))
 
                 prompt = f"Reply to this message from {user_name}: {message.content}"
+                audio_warnings = []
                 contents = await ContextManager.prepare_contents(
                     message, 
                     message_list, 
                     prompt, 
-                    enable_vision=enable_vision, 
+                    enable_vision=enable_vision,
+                    enable_audio=enable_audio,
                     bot_user=self.bot.user,
-                    guild=message.guild
+                    guild=message.guild,
+                    audio_warnings=audio_warnings,
                 )
 
+                msg_attachments = getattr(message, "attachments", None) or []
                 vision_skipped = (not enable_vision) and (
-                    any(ContextManager._is_image(a) for a in (getattr(message, "attachments", None) or []))
+                    any(ContextManager._is_image(a) for a in msg_attachments)
                     or any(item == ContextManager.VISION_DISABLED_CONTEXT_NOTE for item in contents)
                 )
-                logger.info(f"on_message trigger: contents contains {len(contents)} items (vision={enable_vision}, history={len(message_list)})")
+                audio_skipped = (not enable_audio) and (
+                    any(ContextManager._is_audio(a) for a in msg_attachments)
+                    or any(item == ContextManager.AUDIO_DISABLED_CONTEXT_NOTE for item in contents)
+                )
+                logger.info(
+                    f"on_message trigger: contents contains {len(contents)} items "
+                    f"(vision={enable_vision}, audio={enable_audio}, history={len(message_list)})"
+                )
 
                 async def _check_img_quota():
                     if not guild_id:
@@ -745,8 +802,12 @@ class AI(commands.Cog):
                     self.warning_counters[channel_id]['busy'] = 0
                     self.warning_counters[channel_id]['chat_messages_since_busy_warning'] = 999
                 
-                if vision_skipped and response.text and "[IGNORE]" not in response.text:
-                    response.text = f"{response.text}\n-# 👁️ **Vision is disabled on the Free plan** — upgrade to Premium or enable BYOK to let the AI see images."
+                self._append_attachment_notices(
+                    response,
+                    vision_skipped=vision_skipped,
+                    audio_skipped=audio_skipped,
+                    audio_warnings=audio_warnings,
+                )
 
                 await self.response_orchestrator.orchestrate_reply(message, response)
                 
