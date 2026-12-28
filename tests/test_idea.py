@@ -444,6 +444,60 @@ class TestIssueDrafter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.draft.summary, "Just a plain sentence")
         self.assertEqual(result.draft.labels, [IDEA_LABEL])
 
+    def test_parse_turn_json_recovers_truncated_clarifying_json(self):
+        truncated = (
+            '{\n'
+            '  "needs_clarification": true,\n'
+            '  "understanding": "You want to redesign the update command into an interactive Discord modal and menu interface similar to !issue.",\n'
+            '  "questions": [\n'
+            '    "Does the update command deploy bot updates, or broadcast changelog announcements?",\n'
+            '    "What specific steps or form fields should the interactive menu/modal collect?",\n'
+            '    "Who should have access to this command (bot owner/devs only, or server admins)?"\n'
+            '  ],\n'
+            '  "draft": {\n'
+            '    "title": "Interactive modal workfl'
+        )
+        result = parse_turn_json(
+            truncated,
+            fallback_text="remake the update command make it an interactive menu like !issue command",
+        )
+        self.assertTrue(result.needs_clarification)
+        self.assertEqual(len(result.questions), 3)
+        self.assertIn("redesign the update command", result.understanding)
+        self.assertNotIn("{", result.draft.summary)
+
+    def test_parse_turn_json_never_dumps_broken_json_into_draft_summary(self):
+        broken_json = '{"needs_clarification": false, "draft": {"title": "Cut off mid-str'
+        result = parse_turn_json(
+            broken_json,
+            fallback_text="remake the update command make it an interactive menu",
+        )
+        self.assertFalse(result.needs_clarification)
+        self.assertEqual(result.draft.summary, "remake the update command make it an interactive menu")
+        self.assertFalse(result.draft.ai_generated)
+        self.assertNotIn("needs_clarification", result.draft.summary)
+
+    def test_parse_turn_json_handles_trailing_commas_and_unclosed_fence(self):
+        raw = (
+            '```json\n'
+            '{\n'
+            '  "needs_clarification": false,\n'
+            '  "understanding": "Ready to draft.",\n'
+            '  "questions": [],\n'
+            '  "draft": {\n'
+            '    "title": "Interactive update menu",\n'
+            '    "summary": "Turn !update into an interactive Components V2 menu.",\n'
+            '    "expected_behavior": ["Show menu on !update",],\n'
+            '    "labels": ["idea", "ui",],\n'
+            '  },\n'
+            '}'
+        )
+        result = parse_turn_json(raw, fallback_text="interactive update menu")
+        self.assertFalse(result.needs_clarification)
+        self.assertEqual(result.draft.title, "Interactive update menu")
+        self.assertEqual(result.draft.expected_behavior, ["Show menu on !update"])
+        self.assertEqual(result.draft.labels, ["idea", "ui"])
+
     def test_render_github_issue_markdown_is_value_dense(self):
         draft = IssueDraft(
             title="Support MP3 audio attachments in AI chat",
@@ -541,6 +595,8 @@ class TestIssueDrafter(unittest.IsolatedAsyncioTestCase):
         sys_override = mock_manager.execute.call_args.kwargs.get("system_instruction_override", "")
         self.assertIn("HOW SPL1CEAI WORKS:", sys_override)
         self.assertIn("spl1ceAI Discord bot features", sys_override)
+        self.assertEqual(mock_manager.execute.call_args.kwargs.get("response_mime_type"), "application/json")
+        self.assertEqual(mock_manager.execute.call_args.kwargs.get("max_output_tokens"), 4096)
 
         mockup = await drafter.generate_mockup(result.draft)
         self.assertIsNotNone(mockup)
@@ -591,6 +647,44 @@ class TestIssueDrafter(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(seen_instructions[0], "MAINTAINER OVERRIDE")
         self.assertEqual(seen_instructions[1], "CHILL DISCORD BOT PERSONA")
+
+    async def test_gemini_model_json_mode_sets_mime_disables_tools_and_resets(self):
+        from cogs.ai.ai import GeminiModel
+
+        captured_configs = []
+
+        async def fake_generate_content(*, model, contents, config):
+            captured_configs.append(config)
+            return MagicMock(
+                text='{"ok": true}',
+                usage_metadata=MagicMock(prompt_token_count=10, candidates_token_count=5),
+            )
+
+        fake_client = MagicMock()
+        fake_client.aio.models.generate_content = AsyncMock(side_effect=fake_generate_content)
+
+        gemini = GeminiModel(
+            "gemini-test",
+            {"provider": "gemini", "model_id": "gemini-test", "supports_search": True},
+            clients={"gemini": fake_client},
+            default_instruction="DEFAULT",
+        )
+
+        await gemini.query(
+            ["draft this"],
+            system_instruction_override="JSON ONLY",
+            response_mime_type="application/json",
+            max_output_tokens=4096,
+        )
+        await gemini.query(["normal chat"])
+
+        self.assertEqual(captured_configs[0].response_mime_type, "application/json")
+        self.assertEqual(captured_configs[0].max_output_tokens, 4096)
+        self.assertIsNone(captured_configs[0].tools)
+
+        self.assertIsNone(captured_configs[1].response_mime_type)
+        self.assertEqual(captured_configs[1].max_output_tokens, 2048)
+        self.assertIsNotNone(captured_configs[1].tools)
 
 
 class TestIssuesCogFlow(unittest.IsolatedAsyncioTestCase):

@@ -19,6 +19,7 @@ MAX_DRAFT_QUESTIONS = 3
 MAX_BEHAVIOR_POINTS = 6
 MAX_DRAFT_LABELS = 3
 MAX_ISSUE_IMAGES = 4
+ISSUE_DRAFTER_MAX_OUTPUT_TOKENS = 4096
 
 DEFAULT_CONTEXT_MAX_CHARS = 2200
 VISION_CONTEXT_MAX_CHARS = 1450
@@ -366,6 +367,12 @@ def _extract_json_object(raw_response: str) -> Optional[dict]:
     candidates = []
     if fenced:
         candidates.append(fenced.group(1))
+    else:
+        # Handle unclosed leading code fence (e.g., ```json\n{...})
+        stripped_fence = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        stripped_fence = re.sub(r"\s*```$", "", stripped_fence).strip()
+        if stripped_fence != text:
+            candidates.append(stripped_fence)
     candidates.append(text)
 
     start = text.find("{")
@@ -374,13 +381,59 @@ def _extract_json_object(raw_response: str) -> Optional[dict]:
         candidates.append(text[start : end + 1])
 
     for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            continue
+        for attempt in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate)):
+            try:
+                parsed = json.loads(attempt)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                continue
     return None
+
+
+def _decode_json_field(text: str, field_name: str):
+    """Decodes a single complete JSON value for `field_name` from a possibly truncated JSON object."""
+    match = re.search(rf'"{re.escape(field_name)}"\s*:\s*', text)
+    if not match:
+        return None
+    decoder = json.JSONDecoder()
+    try:
+        value, _ = decoder.raw_decode(text, match.end())
+        return value
+    except Exception:
+        return None
+
+
+def _extract_partial_clarification(raw_response: str) -> Optional[dict]:
+    """Recovers a clarifying turn when the model truncated later in the JSON (e.g. inside `draft`)."""
+    if not raw_response or "{" not in raw_response:
+        return None
+    needs_clarification = _decode_json_field(raw_response, "needs_clarification")
+    if needs_clarification is not True:
+        return None
+    questions = _decode_json_field(raw_response, "questions")
+    if not isinstance(questions, list) or not _clean_string_list(questions, MAX_DRAFT_QUESTIONS):
+        return None
+    understanding = _decode_json_field(raw_response, "understanding")
+    return {
+        "needs_clarification": True,
+        "understanding": understanding if isinstance(understanding, str) else "",
+        "questions": questions,
+        "draft": {},
+    }
+
+
+def _looks_like_json(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    if stripped.startswith(("{", "[", "```json", "```JSON")):
+        return True
+    if stripped.startswith("```") and "{" in stripped:
+        return True
+    return bool(
+        re.search(r'"(?:needs_clarification|expected_behavior|draft)"\s*:', stripped)
+    )
 
 
 def parse_turn_json(
@@ -393,15 +446,25 @@ def parse_turn_json(
     """Parses the LLM JSON output into an IssueTurnResult (clarify vs ready draft)."""
     data = _extract_json_object(raw_response)
     if not data:
+        data = _extract_partial_clarification(raw_response)
+        if data:
+            logger.warning("IssueDrafter recovered clarifying turn from truncated JSON output.")
+    if not data:
         logger.warning("IssueDrafter received non-JSON model output; falling back to concise draft.")
-        cleaned_fallback = (raw_response or fallback_text).strip()
+        cleaned_fallback = (raw_response or "").strip()
+        is_broken_json = _looks_like_json(cleaned_fallback)
+        summary = (
+            fallback_text.strip()
+            if is_broken_json or not cleaned_fallback
+            else cleaned_fallback[:500]
+        )
         draft = IssueDraft(
             title=build_idea_title(fallback_text),
-            summary=cleaned_fallback[:500] or fallback_text.strip(),
+            summary=summary or fallback_text.strip(),
             expected_behavior=[],
             labels=_sanitize_labels([], issue_type=issue_type),
             issue_type=issue_type,
-            ai_generated=True,
+            ai_generated=not is_broken_json,
         )
         return IssueTurnResult(
             needs_clarification=False,
@@ -594,6 +657,8 @@ class IssueDrafter:
             guild_settings=effective_settings,
             contents=contents,
             system_instruction_override=system_instruction,
+            response_mime_type="application/json",
+            max_output_tokens=ISSUE_DRAFTER_MAX_OUTPUT_TOKENS,
         )
         result = parse_turn_json(
             response.text or "",
