@@ -460,11 +460,14 @@ class AI(commands.Cog):
         if vision_skipped:
             notes.append("-# 👁️ **Vision is disabled on the Free plan** — upgrade to Premium or enable BYOK to let the AI see images.")
         if audio_skipped:
-            notes.append("-# 🎵 **Audio input is disabled on the Free plan** — upgrade to Premium or enable BYOK to let the AI listen to MP3 files.")
+            notes.append("-# 🎵 **Audio input is disabled on the Free plan** — upgrade to Premium or enable BYOK to let the AI listen to MP3 and voice messages.")
         if getattr(response, "audio_unsupported", False):
             model_label = getattr(response, "display_name", None) or getattr(response, "model_name", None) or "this model"
-            notes.append(f"-# 🎵 **Audio input isn't supported by {model_label}** — switch to a Gemini model to analyze MP3 files.")
-        for warning in (audio_warnings or []):
+            notes.append(f"-# 🎵 **Audio input isn't supported by {model_label}** — switch to a Gemini model to analyze audio attachments.")
+        warnings_list = list(audio_warnings or [])
+        if getattr(response, "audio_budget_omitted", False) and not any("token limit" in w for w in warnings_list):
+            warnings_list.append("Audio was omitted to fit the context token limit.")
+        for warning in warnings_list:
             notes.append(f"-# ⚠️ {warning}")
         if notes:
             response.text = f"{response.text}\n" + "\n".join(notes)
@@ -472,7 +475,7 @@ class AI(commands.Cog):
     @commands.hybrid_command(name="ask", aliases=["llm", "ai"])
     @commands.guild_only()
     async def ask(self, ctx, question: str, attachment: typing.Optional[discord.Attachment] = None):
-        """Asks the AI a question. Optionally attach an image, MP3 audio, or text file."""
+        """Asks the AI a question. Optionally attach an image, audio (MP3/OGG), or text file."""
         allowed, reason, usage = await self.check_quota(ctx.guild.id if ctx.guild else None)
         if not allowed:
             raise AIQuotaReachedError(message=reason, reset_ts=usage.get("next_reset_ts"))
@@ -614,6 +617,12 @@ class AI(commands.Cog):
         await ctx.reply(SuccessMessages.summon_success(time_str))
 
 
+    @staticmethod
+    def _is_voice_message(message: discord.Message) -> bool:
+        """Returns True if the message is a Discord voice message."""
+        flags = getattr(message, "flags", None)
+        return getattr(flags, "voice", False) is True
+
     def _is_bot_role_mentioned(self, message: discord.Message) -> bool:
         """Returns True if the message mentions this bot's own managed role."""
         if not message.guild or not self.bot.user:
@@ -657,8 +666,9 @@ class AI(commands.Cog):
             except Exception:
                 pass
 
-        # 4. In chatbot channel or summoned channel: only respond if mentioned or replied to
-        if is_mentioned or is_reply_to_bot:
+        # 4. In chatbot channel or summoned channel: respond if mentioned, replied to, or a Discord voice message
+        is_voice_message = self._is_voice_message(message)
+        if is_mentioned or is_reply_to_bot or is_voice_message:
             return True, is_summoned, is_chatbot_channel
 
         return False, is_summoned, is_chatbot_channel
@@ -728,7 +738,14 @@ class AI(commands.Cog):
                     author = message.guild.get_member(author.id) or author
                 user_name = getattr(author, "display_name", str(author))
 
-                prompt = f"Reply to this message from {user_name}: {message.content}"
+                msg_attachments = getattr(message, "attachments", None) or []
+                has_direct_audio = any(ContextManager._is_audio(a) for a in msg_attachments)
+                if message.content and message.content.strip():
+                    prompt = f"Reply to this message from {user_name}: {message.content}"
+                elif self._is_voice_message(message) or has_direct_audio:
+                    prompt = f"Reply to this voice message from {user_name}. Listen to the attached audio and respond directly."
+                else:
+                    prompt = f"Reply to this message from {user_name}: {message.content}"
                 audio_warnings = []
                 contents = await ContextManager.prepare_contents(
                     message, 
@@ -741,7 +758,6 @@ class AI(commands.Cog):
                     audio_warnings=audio_warnings,
                 )
 
-                msg_attachments = getattr(message, "attachments", None) or []
                 vision_skipped = (not enable_vision) and (
                     any(ContextManager._is_image(a) for a in msg_attachments)
                     or any(item == ContextManager.VISION_DISABLED_CONTEXT_NOTE for item in contents)

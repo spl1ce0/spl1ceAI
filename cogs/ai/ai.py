@@ -30,7 +30,7 @@ from .context import (
     MAX_ATTACHMENT_BYTES, MAX_AUDIO_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES,
     MAX_TOTAL_ATTACHMENT_BYTES, MAX_AUDIO_DURATION_SECONDS,
     estimate_tokens, estimate_audio_tokens, fit_prompt, limit_contents,
-    is_audio_item, inspect_mp3,
+    is_audio_item, inspect_audio,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,7 +59,8 @@ class AIResponse:
         failover_reason: str = None,
         estimated_cost: float = 0.0,
         display_name: str = None,
-        audio_unsupported: bool = False
+        audio_unsupported: bool = False,
+        audio_budget_omitted: bool = False
     ):
         self.text = text
         self.usage_metadata = AIUsage(prompt_tokens, completion_tokens)
@@ -72,6 +73,7 @@ class AIResponse:
         self.failover_reason = failover_reason
         self.estimated_cost = estimated_cost
         self.audio_unsupported = audio_unsupported
+        self.audio_budget_omitted = audio_budget_omitted
 
 class Model(ABC):
     """Represents a specific configured LLM (e.g. 'gpt-5-mini')."""
@@ -158,6 +160,7 @@ class Model(ABC):
             else None
         )
         audio_dropped = False
+        audio_budget_omitted = False
         try:
             # Reserve system instructions and request framing on every provider attempt.
             instruction_tokens = estimate_tokens(self._get_system_instructions(custom_prompt))
@@ -171,7 +174,10 @@ class Model(ABC):
                     0,
                     f"[Audio attachment omitted: {self.display_name} does not support audio input]\n",
                 )
+            audio_before_limit = sum(1 for item in query_contents if is_audio_item(item))
             query_contents = limit_contents(query_contents, budget)
+            audio_after_limit = sum(1 for item in query_contents if is_audio_item(item))
+            audio_budget_omitted = audio_after_limit < audio_before_limit
             response = await self._execute_query(query_contents, timeout, custom_prompt=custom_prompt, custom_key=custom_key)
         finally:
             if override_token is not None:
@@ -180,6 +186,7 @@ class Model(ABC):
         response.display_name = self.display_name
         response.provider = self.provider
         response.audio_unsupported = audio_dropped
+        response.audio_budget_omitted = audio_budget_omitted
         
         # 2. Check for image generation tags
         if response.text:
@@ -1005,8 +1012,9 @@ class ContextManager:
     """Formats chat transcripts and extracts file attachments as raw bytes."""
     HISTORY_ATTACHMENT_LIMIT = 3
     _IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.bmp')
-    _AUDIO_EXTENSIONS = ('.mp3',)
-    _AUDIO_MIME_ALIASES = frozenset({'audio/mpeg', 'audio/mp3', 'audio/x-mp3', 'audio/mpeg3', 'audio/x-mpeg-3'})
+    _AUDIO_EXTENSIONS = ('.mp3', '.ogg', '.opus')
+    _MP3_MIME_ALIASES = frozenset({'audio/mpeg', 'audio/mp3', 'audio/x-mpeg', 'audio/x-mp3', 'audio/mpeg3', 'audio/x-mpeg-3'})
+    _OGG_MIME_ALIASES = frozenset({'audio/ogg', 'audio/opus', 'application/ogg'})
     VISION_DISABLED_CONTEXT_NOTE = "[Image attachment omitted: vision is disabled on this server's Free plan]\n"
     AUDIO_DISABLED_CONTEXT_NOTE = "[Audio attachment omitted: audio input is disabled on this server's Free plan]\n"
 
@@ -1017,8 +1025,10 @@ class ContextManager:
         mime = content_type.split(";", 1)[0].strip().lower()
         if mime == "image/jpg":
             return "image/jpeg"
-        if mime in cls._AUDIO_MIME_ALIASES:
+        if mime in cls._MP3_MIME_ALIASES:
             return "audio/mpeg"
+        if mime in cls._OGG_MIME_ALIASES:
+            return "audio/ogg"
         return mime
 
     @classmethod
@@ -1034,7 +1044,7 @@ class ContextManager:
     @classmethod
     def _is_audio(cls, attachment: discord.Attachment) -> bool:
         mime = cls._normalize_mime_type(getattr(attachment, "content_type", None))
-        if mime == "audio/mpeg":
+        if mime in ("audio/mpeg", "audio/ogg"):
             return True
         if mime and mime != "application/octet-stream":
             return False
@@ -1043,6 +1053,12 @@ class ContextManager:
 
     @classmethod
     def _get_audio_mime_type(cls, attachment: discord.Attachment) -> str:
+        mime = cls._normalize_mime_type(getattr(attachment, "content_type", None))
+        if mime in ("audio/mpeg", "audio/ogg"):
+            return mime
+        filename = (getattr(attachment, "filename", "") or "").lower()
+        if filename.endswith(('.ogg', '.opus')):
+            return "audio/ogg"
         return "audio/mpeg"
 
     @staticmethod
@@ -1262,7 +1278,7 @@ class ContextManager:
                         limit_mb = file_limit // (1024 * 1024)
                         contents.append(f"[Audio attachment skipped: {att.filename} exceeds the {limit_mb} MB limit]\n")
                         if is_direct and audio_warnings is not None:
-                            audio_warnings.append(f"Skipped `{att.filename}`: exceeds the {limit_mb} MB MP3 limit.")
+                            audio_warnings.append(f"Skipped `{att.filename}`: exceeds the {limit_mb} MB audio limit.")
                     elif download_bytes + size > MAX_TOTAL_ATTACHMENT_BYTES:
                         total_mb = MAX_TOTAL_ATTACHMENT_BYTES // (1024 * 1024)
                         contents.append(f"[Audio attachment skipped: {att.filename} exceeds the {total_mb} MB total attachment limit]\n")
@@ -1298,20 +1314,22 @@ class ContextManager:
                 if len(audio_bytes) > MAX_AUDIO_ATTACHMENT_BYTES:
                     limit_mb = MAX_AUDIO_ATTACHMENT_BYTES // (1024 * 1024)
                     if is_direct and audio_warnings is not None:
-                        audio_warnings.append(f"Skipped `{att.filename}`: exceeds the {limit_mb} MB MP3 limit.")
+                        audio_warnings.append(f"Skipped `{att.filename}`: exceeds the {limit_mb} MB audio limit.")
                     return f"[Audio attachment skipped: {att.filename} exceeds the {limit_mb} MB limit]\n"
 
+                audio_mime = cls._get_audio_mime_type(att)
+                hint_duration = getattr(att, "duration", None)
                 try:
-                    mp3_info = inspect_mp3(audio_bytes)
+                    audio_info = inspect_audio(audio_bytes, audio_mime, hint_duration=hint_duration)
                 except ValueError as e:
-                    logger.warning(f"Invalid MP3 attachment {att.filename}: {e}")
+                    logger.warning(f"Invalid audio attachment {att.filename} ({audio_mime}): {e}")
                     if is_direct and audio_warnings is not None:
-                        audio_warnings.append(f"Couldn't process `{att.filename}`: file appears corrupted or is not a valid MP3.")
-                    return f"[Audio attachment unreadable: {att.filename} is corrupted or not a valid MP3]\n"
+                        audio_warnings.append(f"Couldn't process `{att.filename}`: file appears corrupted or is not a valid MP3/OGG audio file.")
+                    return f"[Audio attachment unreadable: {att.filename} is corrupted or not a valid audio file]\n"
 
-                if mp3_info.duration_seconds > MAX_AUDIO_DURATION_SECONDS:
-                    mins = int(mp3_info.duration_seconds // 60)
-                    secs = int(mp3_info.duration_seconds % 60)
+                if audio_info.duration_seconds > MAX_AUDIO_DURATION_SECONDS:
+                    mins = int(audio_info.duration_seconds // 60)
+                    secs = int(audio_info.duration_seconds % 60)
                     max_mins = MAX_AUDIO_DURATION_SECONDS // 60
                     if is_direct and audio_warnings is not None:
                         audio_warnings.append(
@@ -1322,10 +1340,10 @@ class ContextManager:
                 return {
                     "type": "audio",
                     "data": audio_bytes,
-                    "mime_type": cls._get_audio_mime_type(att),
+                    "mime_type": audio_mime,
                     "filename": att.filename,
-                    "duration_seconds": mp3_info.duration_seconds,
-                    "estimated_tokens": estimate_audio_tokens(mp3_info.duration_seconds),
+                    "duration_seconds": audio_info.duration_seconds,
+                    "estimated_tokens": estimate_audio_tokens(audio_info.duration_seconds),
                 }
             try:
                 file_bytes = await att.read()

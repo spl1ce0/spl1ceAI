@@ -22,9 +22,44 @@ from cogs.ai.context import (
     estimate_audio_tokens,
     estimate_item_tokens,
     estimate_tokens,
+    inspect_audio,
     inspect_mp3,
+    inspect_ogg,
     is_audio_item,
 )
+
+
+def make_ogg_opus_bytes(duration_seconds: float = 5.0, *, pre_skip: int = 312) -> bytes:
+    """Builds a minimal valid two-page Ogg/Opus stream with exact granule duration."""
+    def _ogg_page(header_type: int, granule: int, seq: int, payload: bytes) -> bytes:
+        segments = []
+        rem = len(payload)
+        while rem >= 255:
+            segments.append(255)
+            rem -= 255
+        segments.append(rem)
+        return (
+            b"OggS"
+            + bytes([0, header_type])
+            + int(granule).to_bytes(8, "little", signed=True)
+            + (1).to_bytes(4, "little")
+            + seq.to_bytes(4, "little")
+            + (0).to_bytes(4, "little")
+            + bytes([len(segments)])
+            + bytes(segments)
+            + payload
+        )
+
+    opus_head = (
+        b"OpusHead"
+        + bytes([1, 1])  # version=1, channels=1
+        + pre_skip.to_bytes(2, "little")
+        + (48000).to_bytes(4, "little")
+        + (0).to_bytes(2, "little")
+        + bytes([0])
+    )
+    end_granule = int(duration_seconds * 48000) + pre_skip
+    return _ogg_page(0x02, 0, 0, opus_head) + _ogg_page(0x04, end_granule, 1, b"\x00" * 32)
 
 
 def make_mp3_bytes(num_frames: int = 10, *, id3v2: bool = False, id3v1: bool = False, xing_frames: int | None = None) -> bytes:
@@ -126,16 +161,37 @@ class TestMP3Inspection(unittest.TestCase):
                 inspect_mp3(bad)
 
 
+    def test_valid_ogg_opus_and_invalid_ogg_rejected(self):
+        ogg = make_ogg_opus_bytes(12.5)
+        info = inspect_ogg(ogg)
+        self.assertEqual(info.sample_rate, 48000)
+        self.assertAlmostEqual(info.duration_seconds, 12.5, delta=0.05)
+
+        info_via_dispatch = inspect_audio(ogg, "audio/ogg")
+        self.assertAlmostEqual(info_via_dispatch.duration_seconds, 12.5, delta=0.05)
+
+        for bad in (b"", b"OggS" + b"\x00" * 10, b"not an ogg file" * 5, b"OggS\x00\x02" + b"\x00" * 21 + b"\x04FAKE"):
+            with self.assertRaises(ValueError):
+                inspect_ogg(bad)
+
+
 class TestAudioMimeAndHistory(unittest.TestCase):
     def test_audio_mime_normalization_and_extension_fallback(self):
         self.assertTrue(ContextManager._is_audio(audio_attachment(1, filename="x.bin", content_type="audio/mpeg; charset=binary")))
         self.assertTrue(ContextManager._is_audio(audio_attachment(2, filename="x.bin", content_type="AUDIO/MP3")))
         self.assertTrue(ContextManager._is_audio(audio_attachment(3, filename="x.bin", content_type="audio/x-mp3")))
-        self.assertTrue(ContextManager._is_audio(audio_attachment(4, filename="CLIP.MP3", content_type="application/octet-stream")))
-        self.assertTrue(ContextManager._is_audio(audio_attachment(5, filename="clip.mp3", content_type=None)))
-        self.assertFalse(ContextManager._is_audio(audio_attachment(6, filename="notes.txt", content_type="application/octet-stream")))
-        self.assertFalse(ContextManager._is_audio(audio_attachment(7, filename="fake.mp3", content_type="text/plain")))
-        self.assertFalse(ContextManager._is_audio(audio_attachment(8, filename="pic.png", content_type="image/png")))
+        self.assertTrue(ContextManager._is_audio(audio_attachment(4, filename="x.bin", content_type="audio/x-mpeg")))
+        self.assertTrue(ContextManager._is_audio(audio_attachment(5, filename="voice-message.ogg", content_type="audio/ogg")))
+        self.assertTrue(ContextManager._is_audio(audio_attachment(6, filename="voice.opus", content_type="audio/opus")))
+        self.assertTrue(ContextManager._is_audio(audio_attachment(7, filename="CLIP.MP3", content_type="application/octet-stream")))
+        self.assertTrue(ContextManager._is_audio(audio_attachment(8, filename="voice-message.ogg", content_type="application/octet-stream")))
+        self.assertTrue(ContextManager._is_audio(audio_attachment(9, filename="clip.mp3", content_type=None)))
+        self.assertFalse(ContextManager._is_audio(audio_attachment(10, filename="notes.txt", content_type="application/octet-stream")))
+        self.assertFalse(ContextManager._is_audio(audio_attachment(11, filename="fake.mp3", content_type="text/plain")))
+        self.assertFalse(ContextManager._is_audio(audio_attachment(12, filename="pic.png", content_type="image/png")))
+        self.assertEqual(ContextManager._get_audio_mime_type(audio_attachment(13, filename="voice-message.ogg", content_type="audio/ogg")), "audio/ogg")
+        self.assertEqual(ContextManager._get_audio_mime_type(audio_attachment(14, filename="voice-message.ogg", content_type="application/octet-stream")), "audio/ogg")
+        self.assertEqual(ContextManager._get_audio_mime_type(audio_attachment(15, filename="song.mp3", content_type="audio/x-mpeg")), "audio/mpeg")
 
     def test_format_history_labels_audio_attachments(self):
         msg = make_message("listen to this", [audio_attachment(1, filename="note.mp3")], msg_id=1)
@@ -355,6 +411,72 @@ class TestAudioGatingAndCog(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(is_audio_item(item) for item in executed_contents))
         log_kwargs = cog.bot.db_manager.log_ai_transaction.await_args.kwargs
         self.assertEqual(log_kwargs["trigger_type"], "ask_audio")
+
+    async def test_discord_voice_message_triggers_in_chatbot_channel_and_sends_ogg(self):
+        import discord
+
+        class _AsyncTyping:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        cog = object.__new__(AI)
+        cog.bot = SimpleNamespace(
+            settings_cache={1: {"is_premium": 1, "cbc_enabled": 1, "cbc_channels": [10]}},
+            user=SimpleNamespace(id=999, display_name="spl1ceAI"),
+            get_context=AsyncMock(return_value=SimpleNamespace(guild=None)),
+            db_manager=SimpleNamespace(
+                check_ai_quota_allowance=AsyncMock(return_value=(True, "ok", {})),
+                record_guild_ai_usage=AsyncMock(),
+                log_ai_transaction=AsyncMock(),
+            ),
+        )
+        cog.active_summons = {}
+        cog.warning_counters = {}
+        cog._get_chat_history = AsyncMock(return_value=[])
+        cog.model_manager = SimpleNamespace(execute=AsyncMock(return_value=AIResponse("Heard your voice note!")))
+        cog.response_orchestrator = SimpleNamespace(orchestrate_reply=AsyncMock())
+
+        ogg_bytes = make_ogg_opus_bytes(4.0)
+        voice_att = audio_attachment(20, filename="voice-message.ogg", content_type="audio/ogg", payload=ogg_bytes)
+        voice_att.duration = 4.0
+
+        def _make_voice_msg(channel_id):
+            msg = SimpleNamespace(
+                id=77,
+                content="",
+                author=SimpleNamespace(id=1, display_name="Marcelo", bot=False),
+                guild=SimpleNamespace(id=1, self_role=None, get_member=lambda uid: None),
+                channel=SimpleNamespace(id=channel_id, typing=lambda: _AsyncTyping()),
+                attachments=[voice_att],
+                mentions=[],
+                role_mentions=[],
+                reference=None,
+                type=discord.MessageType.default,
+                flags=SimpleNamespace(voice=True),
+                is_system=lambda: False,
+            )
+            return msg
+
+        # Auto-triggers in configured chatbot channel without @mention
+        should_in_cbc, _, is_cbc = await cog._parse_message_triggers(_make_voice_msg(10))
+        self.assertTrue(should_in_cbc)
+        self.assertTrue(is_cbc)
+
+        # Does NOT trigger in non-chatbot channels
+        should_outside, _, _ = await cog._parse_message_triggers(_make_voice_msg(99))
+        self.assertFalse(should_outside)
+
+        # Sends audio/ogg bytes + non-empty voice prompt to model
+        await cog._generate_message_reply(_make_voice_msg(10), guild_id=1, channel_id=10, trigger_type="cbc")
+        voice_att.read.assert_awaited_once()
+        sent_contents = cog.model_manager.execute.await_args.args[1]
+        audio_items = [item for item in sent_contents if is_audio_item(item)]
+        self.assertEqual(len(audio_items), 1)
+        self.assertEqual(audio_items[0]["mime_type"], "audio/ogg")
+        self.assertIn("voice message", sent_contents[-1].lower())
 
 
 class TestProviderAudioRouting(unittest.IsolatedAsyncioTestCase):

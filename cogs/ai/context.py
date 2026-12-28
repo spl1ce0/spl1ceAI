@@ -210,6 +210,73 @@ def inspect_mp3(data: bytes) -> MP3Info:
     raise ValueError("File is corrupted or not a valid MP3 audio file.")
 
 
+def inspect_ogg(data: bytes, *, hint_duration: float | None = None) -> MP3Info:
+    """Validates OGG (Opus/Vorbis) audio bytes and estimates duration in pure Python."""
+    if not data or len(data) < 28 or data[:4] != b"OggS" or data[4] != 0:
+        raise ValueError("File is corrupted or not a valid OGG audio file.")
+
+    n_seg = data[26]
+    payload_start = 27 + n_seg
+    if payload_start > len(data):
+        raise ValueError("Corrupted OGG: truncated page header.")
+    payload_len = sum(data[27:payload_start])
+    if payload_start + payload_len > len(data):
+        raise ValueError("Corrupted OGG: truncated page payload.")
+
+    bos = data[payload_start:payload_start + payload_len]
+    pre_skip = 0
+    if bos.startswith(b"OpusHead") and len(bos) >= 19:
+        # RFC 7845: Opus granule position always uses a 48 kHz clock.
+        sample_rate = 48000
+        pre_skip = int.from_bytes(bos[10:12], "little")
+    elif bos.startswith(b"\x01vorbis") and len(bos) >= 16:
+        sample_rate = int.from_bytes(bos[12:16], "little")
+        if sample_rate <= 0:
+            raise ValueError("Corrupted OGG: invalid Vorbis sample rate.")
+    else:
+        raise ValueError("Corrupted or unsupported OGG audio stream.")
+
+    duration = None
+    search_end = len(data)
+    while search_end >= 28:
+        page_pos = data.rfind(b"OggS", 0, search_end)
+        if page_pos == -1:
+            break
+        if (
+            page_pos + 27 <= len(data)
+            and data[page_pos + 4] == 0
+            and (data[page_pos + 5] & 0xF8) == 0
+        ):
+            seg_count = data[page_pos + 26]
+            if page_pos + 27 + seg_count <= len(data):
+                granule = int.from_bytes(data[page_pos + 6:page_pos + 14], "little", signed=True)
+                if granule >= 0:
+                    duration = max(0.0, (granule - pre_skip) / float(sample_rate))
+                    break
+        search_end = page_pos
+
+    if duration is None:
+        if isinstance(hint_duration, (int, float)) and hint_duration > 0:
+            duration = float(hint_duration)
+        else:
+            duration = 0.0
+
+    bitrate_kbps = int((len(data) * 8) / (duration * 1000.0)) if duration > 0 else 0
+    return MP3Info(
+        duration_seconds=duration,
+        bitrate_kbps=bitrate_kbps,
+        sample_rate=sample_rate,
+    )
+
+
+def inspect_audio(data: bytes, mime_type: str = "audio/mpeg", *, hint_duration: float | None = None) -> MP3Info:
+    """Validates MP3 or OGG audio bytes and returns duration/rate metadata."""
+    mime = (mime_type or "").split(";", 1)[0].strip().lower()
+    if mime in ("audio/ogg", "audio/opus", "application/ogg"):
+        return inspect_ogg(data, hint_duration=hint_duration)
+    return inspect_mp3(data)
+
+
 def estimate_tokens(text: str) -> int:
     # Conservative tokenizer-independent estimate: ~3 UTF-8 bytes per token
     # (English averages ~4 bytes/token, code ~2.5-3, CJK/emoji 1.5-3).
