@@ -39,6 +39,14 @@ _SYSTEM_INSTRUCTION_OVERRIDE: contextvars.ContextVar[typing.Optional[str]] = con
     "_system_instruction_override",
     default=None,
 )
+_RESPONSE_MIME_TYPE_OVERRIDE: contextvars.ContextVar[typing.Optional[str]] = contextvars.ContextVar(
+    "_response_mime_type_override",
+    default=None,
+)
+_MAX_OUTPUT_TOKENS_OVERRIDE: contextvars.ContextVar[typing.Optional[int]] = contextvars.ContextVar(
+    "_max_output_tokens_override",
+    default=None,
+)
 
 class AIUsage:
     def __init__(self, prompt_tokens: int, completion_tokens: int):
@@ -153,10 +161,22 @@ class Model(ABC):
         image_quota_checker: typing.Optional[typing.Callable] = None,
         custom_key: typing.Optional[str] = None,
         system_instruction_override: typing.Optional[str] = None,
+        response_mime_type: typing.Optional[str] = None,
+        max_output_tokens: typing.Optional[int] = None,
     ) -> AIResponse:
         override_token = (
             _SYSTEM_INSTRUCTION_OVERRIDE.set(system_instruction_override)
             if system_instruction_override is not None
+            else None
+        )
+        mime_token = (
+            _RESPONSE_MIME_TYPE_OVERRIDE.set(response_mime_type)
+            if response_mime_type is not None
+            else None
+        )
+        max_tokens_token = (
+            _MAX_OUTPUT_TOKENS_OVERRIDE.set(max_output_tokens)
+            if max_output_tokens is not None
             else None
         )
         audio_dropped = False
@@ -182,14 +202,18 @@ class Model(ABC):
         finally:
             if override_token is not None:
                 _SYSTEM_INSTRUCTION_OVERRIDE.reset(override_token)
+            if mime_token is not None:
+                _RESPONSE_MIME_TYPE_OVERRIDE.reset(mime_token)
+            if max_tokens_token is not None:
+                _MAX_OUTPUT_TOKENS_OVERRIDE.reset(max_tokens_token)
         response.model_name = self.name
         response.display_name = self.display_name
         response.provider = self.provider
         response.audio_unsupported = audio_dropped
         response.audio_budget_omitted = audio_budget_omitted
         
-        # 2. Check for image generation tags
-        if response.text:
+        # 2. Check for image generation tags (skip in structured JSON mode)
+        if response.text and response_mime_type != "application/json":
             pattern = r"\[GENERATE_IMAGE:\s*(.*?)\]"
             match = re.search(pattern, response.text, re.IGNORECASE | re.DOTALL)
             
@@ -280,17 +304,22 @@ class GeminiModel(Model):
         # 1. Filter vision / audio based on model capabilities
         query_contents = self._filter_media_contents(contents)
 
-        # 2. Search grounding
+        # 2. Search grounding (disabled in JSON response mode because Gemini rejects tools + JSON mime type)
+        response_mime_type = _RESPONSE_MIME_TYPE_OVERRIDE.get()
+        max_output_tokens = _MAX_OUTPUT_TOKENS_OVERRIDE.get() or DefaultSettings.DEFAULT_MAX_OUTPUT_TOKENS
         config_tools = None
-        if self.supports_search:
+        if self.supports_search and response_mime_type != "application/json":
             config_tools = [types.Tool(google_search=types.GoogleSearch())]
             
         try:
-            config = types.GenerateContentConfig(
-                system_instruction=self._get_system_instructions(custom_prompt),
-                tools=config_tools,
-                max_output_tokens=DefaultSettings.DEFAULT_MAX_OUTPUT_TOKENS
-            )
+            config_kwargs = {
+                "system_instruction": self._get_system_instructions(custom_prompt),
+                "tools": config_tools,
+                "max_output_tokens": max_output_tokens,
+            }
+            if response_mime_type:
+                config_kwargs["response_mime_type"] = response_mime_type
+            config = types.GenerateContentConfig(**config_kwargs)
             
             gemini_contents = []
             for item in query_contents:
@@ -412,8 +441,10 @@ class OpenAIModel(Model):
         query_contents = self._filter_media_contents(contents)
 
         try:
-            # Use Responses API if web search is enabled and supported by the SDK version
-            if self.supports_search and hasattr(client, "responses"):
+            response_mime_type = _RESPONSE_MIME_TYPE_OVERRIDE.get()
+            max_output_tokens = _MAX_OUTPUT_TOKENS_OVERRIDE.get() or DefaultSettings.DEFAULT_MAX_OUTPUT_TOKENS
+            # Use Responses API if web search is enabled and supported by the SDK version (skip in JSON mode)
+            if self.supports_search and hasattr(client, "responses") and response_mime_type != "application/json":
                 messages = self._convert_prompt(query_contents, is_responses_api=True)
                 response = await client.responses.create(
                     model=self.model_id,
@@ -425,12 +456,15 @@ class OpenAIModel(Model):
                 completion_tokens = response.usage.output_tokens if hasattr(response, 'usage') and response.usage else 0
             else:
                 messages = self._convert_prompt(query_contents, is_responses_api=False, custom_prompt=custom_prompt)
-                response = await client.chat.completions.create(
-                    model=self.model_id,
-                    messages=messages,
-                    max_completion_tokens=DefaultSettings.DEFAULT_MAX_OUTPUT_TOKENS,
-                    temperature=0.6
-                )
+                create_kwargs = {
+                    "model": self.model_id,
+                    "messages": messages,
+                    "max_completion_tokens": max_output_tokens,
+                    "temperature": 0.6,
+                }
+                if response_mime_type == "application/json":
+                    create_kwargs["response_format"] = {"type": "json_object"}
+                response = await client.chat.completions.create(**create_kwargs)
                 text = response.choices[0].message.content
                 prompt_tokens = response.usage.prompt_tokens if response.usage else 0
                 completion_tokens = response.usage.completion_tokens if response.usage else 0
@@ -546,8 +580,10 @@ class AnthropicModel(Model):
 
         try:
             messages = self._convert_prompt(query_contents)
+            response_mime_type = _RESPONSE_MIME_TYPE_OVERRIDE.get()
+            max_output_tokens = _MAX_OUTPUT_TOKENS_OVERRIDE.get() or DefaultSettings.DEFAULT_MAX_OUTPUT_TOKENS
             config_tools = []
-            if self.supports_search:
+            if self.supports_search and response_mime_type != "application/json":
                 config_tools.append({
                     "type": "web_search_20250305",
                     "name": "web_search"
@@ -557,7 +593,7 @@ class AnthropicModel(Model):
                 model=self.model_id,
                 system=self._get_system_instructions(custom_prompt),
                 messages=messages,
-                max_tokens=DefaultSettings.DEFAULT_MAX_OUTPUT_TOKENS,
+                max_tokens=max_output_tokens,
                 temperature=0.6,
                 tools=config_tools if config_tools else None
             )
@@ -631,10 +667,11 @@ class GrokModel(Model):
                 {"role": "user", "content": self._build_openai_user_content(query_contents)},
             ]
             try:
+                max_output_tokens = _MAX_OUTPUT_TOKENS_OVERRIDE.get() or DefaultSettings.DEFAULT_MAX_OUTPUT_TOKENS
                 response = await client.chat.completions.create(
                     model=self.model_id,
                     messages=messages,
-                    max_completion_tokens=DefaultSettings.DEFAULT_MAX_OUTPUT_TOKENS,
+                    max_completion_tokens=max_output_tokens,
                     temperature=0.6
                 )
                 text = response.choices[0].message.content
@@ -752,12 +789,17 @@ class DeepSeekModel(OpenAIModel):
         query_contents = self._filter_media_contents(contents)
         try:
             messages = self._convert_prompt(query_contents, is_responses_api=False, custom_prompt=custom_prompt)
-            response = await client.chat.completions.create(
-                model=self.model_id,
-                messages=messages,
-                max_completion_tokens=DefaultSettings.DEFAULT_MAX_OUTPUT_TOKENS,
-                temperature=0.6
-            )
+            response_mime_type = _RESPONSE_MIME_TYPE_OVERRIDE.get()
+            max_output_tokens = _MAX_OUTPUT_TOKENS_OVERRIDE.get() or DefaultSettings.DEFAULT_MAX_OUTPUT_TOKENS
+            create_kwargs = {
+                "model": self.model_id,
+                "messages": messages,
+                "max_completion_tokens": max_output_tokens,
+                "temperature": 0.6,
+            }
+            if response_mime_type == "application/json":
+                create_kwargs["response_format"] = {"type": "json_object"}
+            response = await client.chat.completions.create(**create_kwargs)
             text = response.choices[0].message.content
             prompt_tokens = response.usage.prompt_tokens if response.usage else 0
             completion_tokens = response.usage.completion_tokens if response.usage else 0
@@ -798,10 +840,11 @@ class GLMModel(OpenAIModel):
         query_contents = self._filter_media_contents(contents)
         try:
             messages = self._convert_prompt(query_contents, is_responses_api=False, custom_prompt=custom_prompt)
+            max_output_tokens = _MAX_OUTPUT_TOKENS_OVERRIDE.get() or DefaultSettings.DEFAULT_MAX_OUTPUT_TOKENS
             response = await client.chat.completions.create(
                 model=self.model_id,
                 messages=messages,
-                max_completion_tokens=DefaultSettings.DEFAULT_MAX_OUTPUT_TOKENS,
+                max_completion_tokens=max_output_tokens,
                 temperature=0.6
             )
             text = response.choices[0].message.content
@@ -926,6 +969,8 @@ class ModelManager:
         contents: list,
         image_quota_checker: typing.Optional[typing.Callable] = None,
         system_instruction_override: typing.Optional[str] = None,
+        response_mime_type: typing.Optional[str] = None,
+        max_output_tokens: typing.Optional[int] = None,
     ) -> AIResponse:
         """Consolidates dynamic resilient failover pipeline execution (with BYOK support)."""
         from cogs.utils.exceptions import (
@@ -986,6 +1031,8 @@ class ModelManager:
                         image_quota_checker=image_quota_checker,
                         custom_key=custom_key,
                         system_instruction_override=system_instruction_override,
+                        response_mime_type=response_mime_type,
+                        max_output_tokens=max_output_tokens,
                     ),
                     timeout=float(actual_timeout)
                 )
