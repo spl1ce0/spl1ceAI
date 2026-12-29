@@ -155,7 +155,7 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
         )
 
         header = _get_header_text(container)
-        self.assertEqual(header, "# Avatar\n<@42424242>")
+        self.assertEqual(header, "# Avatar • <@42424242>")
 
         urls = _get_gallery_urls(container)
         self.assertEqual(len(urls), 1)
@@ -181,7 +181,7 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
                 discord.ui.MediaGallery,
             ],
         )
-        self.assertEqual(_get_header_text(container), "# Avatar\n<@555>")
+        self.assertEqual(_get_header_text(container), "# Avatar • <@555>")
 
         buttons = _get_buttons(container)
         self.assertEqual([b.label for b in buttons], ["Avatar", "Banner"])
@@ -207,7 +207,7 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
 
         interaction.response.edit_message.assert_awaited_once_with(view=view)
         updated = _get_container(view)
-        self.assertEqual(_get_header_text(updated), "# Avatar\n<@555>")
+        self.assertEqual(_get_header_text(updated), "# Avatar • <@555>")
         self.assertTrue(_get_gallery_urls(updated)[0].endswith("/a_banner_gif.gif?size=4096"))
         updated_buttons = _get_buttons(updated)
         self.assertEqual([b.label for b in updated_buttons], ["Avatar", "Banner"])

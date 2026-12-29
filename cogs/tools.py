@@ -90,7 +90,7 @@ class AvatarContainer(ui.Container):
         super().__init__()
 
         active_item = next((item for item in items if item.key == active_key), items[0])
-        self.add_item(ui.TextDisplay(f"# Avatar\n<@{user_id}>"))
+        self.add_item(ui.TextDisplay(f"# Avatar • <@{user_id}>"))
 
         if len(items) > 1:
             nav_row = ui.ActionRow()
