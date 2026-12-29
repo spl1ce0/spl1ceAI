@@ -4,45 +4,187 @@ import tempfile
 import shutil
 import asyncio
 import logging
+from dataclasses import dataclass
+from typing import Awaitable, Callable, Optional, Union
 import yt_dlp
 import discord
 from discord.ext import commands
-from discord import ui
+from discord import app_commands, ui
 from cogs.utils.constants import Emojis
 from cogs.utils.exceptions import InvalidURLError, MediaTooLongError, MediaDownloadError
 
 logger = logging.getLogger(__name__)
 
+AVATAR_ASSET_SIZE = 4096
+AVATAR_VIEW_TIMEOUT = 300.0
 
-class ToolLayoutView(ui.LayoutView):
-    def __init__(self):
-        super().__init__(timeout=None)
+
+@dataclass(frozen=True)
+class AvatarMediaItem:
+    key: str
+    label: str
+    url: str
+
+
+def _asset_max_url(asset: discord.Asset, *, is_default: bool = False) -> str:
+    """Returns the highest-resolution CDN URL for a Discord asset (preserving GIFs)."""
+    if is_default:
+        return asset.url
+    try:
+        return asset.with_size(AVATAR_ASSET_SIZE).url
+    except ValueError:
+        return asset.url
+
+
+def resolve_profile_accent_color(
+    user: Union[discord.User, discord.Member],
+    member: Optional[discord.Member] = None,
+) -> Optional[discord.Color]:
+    """Resolves card accent color from the user's profile accent, falling back to role color."""
+    accent = getattr(user, "accent_color", None)
+    if accent is not None:
+        return accent
+    if member is not None:
+        role_color = getattr(member, "color", None)
+        if role_color is not None and role_color != discord.Color.default():
+            return role_color
+    return None
+
+
+def build_avatar_media_items(
+    user: Union[discord.User, discord.Member],
+    member: Optional[discord.Member] = None,
+) -> list[AvatarMediaItem]:
+    """Builds the ordered list of switchable avatar/banner views for a user."""
+    server_avatar = getattr(member, "guild_avatar", None) if member is not None else None
+    custom_global_avatar = getattr(user, "avatar", None)
+    global_avatar_asset = custom_global_avatar or user.default_avatar
+
+    global_avatar_url = _asset_max_url(
+        global_avatar_asset,
+        is_default=(custom_global_avatar is None),
+    )
+    server_avatar_url = _asset_max_url(server_avatar) if server_avatar is not None else None
+    if server_avatar_url == global_avatar_url:
+        server_avatar_url = None
+
+    items: list[AvatarMediaItem] = []
+    if server_avatar_url is not None:
+        items.append(AvatarMediaItem(key="server_avatar", label="Server Avatar", url=server_avatar_url))
+        items.append(AvatarMediaItem(key="global_avatar", label="Global Avatar", url=global_avatar_url))
+    else:
+        items.append(AvatarMediaItem(key="global_avatar", label="Avatar", url=global_avatar_url))
+
+    server_banner = getattr(member, "guild_banner", None) if member is not None else None
+    global_banner = getattr(user, "banner", None)
+    server_banner_url = _asset_max_url(server_banner) if server_banner is not None else None
+    global_banner_url = _asset_max_url(global_banner) if global_banner is not None else None
+
+    if server_banner_url and global_banner_url and server_banner_url != global_banner_url:
+        items.append(AvatarMediaItem(key="server_banner", label="Server Banner", url=server_banner_url))
+        items.append(AvatarMediaItem(key="global_banner", label="Global Banner", url=global_banner_url))
+    elif server_banner_url:
+        items.append(AvatarMediaItem(key="server_banner", label="Server Banner", url=server_banner_url))
+    elif global_banner_url:
+        items.append(AvatarMediaItem(key="banner", label="Banner", url=global_banner_url))
+
+    return items
 
 
 class AvatarContainer(ui.Container):
-    def __init__(self, member: discord.Member):
+    def __init__(
+        self,
+        username: str,
+        items: list[AvatarMediaItem],
+        active_key: str,
+        *,
+        accent_color: Optional[discord.Color] = None,
+        on_select: Optional[Callable[[str, discord.Interaction], Awaitable[None]]] = None,
+        disabled: bool = False,
+    ):
         super().__init__()
-        self.accent_color = discord.Color.blurple()
-        
-        self.add_item(ui.TextDisplay("### 👤 User Avatar"))
-        self.add_item(ui.Separator())
-        
-        details_text = (
-            f"**User:** {member.mention}\n"
-            f"**Username:** `{member.name}`\n"
-            f"**ID:** `{member.id}`"
+        if accent_color is not None:
+            self.accent_color = accent_color
+
+        active_item = next((item for item in items if item.key == active_key), items[0])
+        safe_username = discord.utils.escape_markdown(username)
+        self.add_item(ui.TextDisplay(f"### {safe_username}\n-# {active_item.label}"))
+        self.add_item(
+            ui.MediaGallery(
+                discord.MediaGalleryItem(
+                    media=active_item.url,
+                    description=f"{username} - {active_item.label}",
+                )
+            )
         )
-        details_display = ui.TextDisplay(details_text)
-        avatar_thumbnail = ui.Thumbnail(media=member.display_avatar.url)
-        
-        avatar_section = ui.Section(details_display, accessory=avatar_thumbnail)
-        self.add_item(avatar_section)
-        self.add_item(ui.Separator())
-        
-        action_row = ui.ActionRow()
-        link_button = ui.Button(label="Open High-Res Avatar", url=member.display_avatar.url, style=discord.ButtonStyle.link)
-        action_row.add_item(link_button)
-        self.add_item(action_row)
+
+        if len(items) > 1:
+            action_row = ui.ActionRow()
+            for item in items[:5]:
+                is_active = item.key == active_item.key
+                btn = ui.Button(
+                    label=item.label,
+                    style=discord.ButtonStyle.primary if is_active else discord.ButtonStyle.secondary,
+                    disabled=disabled or is_active,
+                )
+                if on_select is not None and not disabled:
+                    def _make_callback(target_key: str):
+                        async def _callback(interaction: discord.Interaction):
+                            await on_select(target_key, interaction)
+                        return _callback
+
+                    btn.callback = _make_callback(item.key)
+                action_row.add_item(btn)
+            self.add_item(action_row)
+
+
+class AvatarView(ui.LayoutView):
+    def __init__(
+        self,
+        user: Union[discord.User, discord.Member],
+        member: Optional[discord.Member] = None,
+        *,
+        timeout: Optional[float] = AVATAR_VIEW_TIMEOUT,
+    ):
+        self.username = user.name
+        self.items = build_avatar_media_items(user, member)
+        self.active_key = self.items[0].key
+        self.accent_color = resolve_profile_accent_color(user, member)
+        self.message: Optional[discord.Message] = None
+
+        effective_timeout = timeout if len(self.items) > 1 else None
+        super().__init__(timeout=effective_timeout)
+        self._render()
+        if len(self.items) <= 1:
+            self.stop()
+
+    def _render(self, *, disabled: bool = False) -> None:
+        self.clear_items()
+        self.add_item(
+            AvatarContainer(
+                username=self.username,
+                items=self.items,
+                active_key=self.active_key,
+                accent_color=self.accent_color,
+                on_select=self._select_item,
+                disabled=disabled,
+            )
+        )
+
+    async def _select_item(self, target_key: str, interaction: discord.Interaction) -> None:
+        if any(item.key == target_key for item in self.items):
+            self.active_key = target_key
+        self._render()
+        await interaction.response.edit_message(view=self)
+
+    async def on_timeout(self) -> None:
+        if len(self.items) <= 1 or self.message is None:
+            return
+        self._render(disabled=True)
+        try:
+            await self.message.edit(view=self)
+        except discord.HTTPException:
+            pass
 
 
 class Tools(commands.Cog):
@@ -129,16 +271,31 @@ class Tools(commands.Cog):
             await asyncio.to_thread(shutil.rmtree, tmpdir, ignore_errors=True)
 
     @commands.hybrid_command(name="avatar", aliases=["av", "pfp"])
-    @commands.guild_only()
-    async def avatar(self, ctx, member: discord.Member = None):
-        """Displays the avatar of a user in a clean V2 system card."""
-        member = member or ctx.author
-        
-        view = ToolLayoutView()
-        container = AvatarContainer(member)
-        view.add_item(container)
-        
-        await ctx.reply(view=view)
+    @app_commands.describe(user="User to view (mention, username, or user ID)")
+    async def avatar(
+        self,
+        ctx: commands.Context,
+        user: Optional[Union[discord.Member, discord.User]] = None,
+    ):
+        """Shows a user's full-size avatar and banner."""
+        await ctx.defer()
+
+        target = user or ctx.author
+        member: Optional[discord.Member] = target if isinstance(target, discord.Member) else None
+        if member is None and ctx.guild is not None:
+            member = ctx.guild.get_member(target.id)
+
+        profile_user: Union[discord.User, discord.Member] = target
+        try:
+            fetched = await self.bot.fetch_user(target.id)
+            if fetched is not None:
+                profile_user = fetched
+        except discord.HTTPException:
+            logger.debug("Could not fetch full user profile for %s; using cached object.", target.id)
+
+        view = AvatarView(profile_user, member)
+        message = await ctx.reply(view=view, mention_author=False)
+        view.message = message
 
     @commands.hybrid_command(name="invite", aliases=["addbot", "add"])
     async def invite(self, ctx):
