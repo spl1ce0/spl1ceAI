@@ -79,6 +79,7 @@ def build_avatar_media_items(
 class AvatarContainer(ui.Container):
     def __init__(
         self,
+        user_id: int,
         username: str,
         items: list[AvatarMediaItem],
         active_key: str,
@@ -89,8 +90,27 @@ class AvatarContainer(ui.Container):
         super().__init__()
 
         active_item = next((item for item in items if item.key == active_key), items[0])
-        safe_username = discord.utils.escape_markdown(username)
-        self.add_item(ui.TextDisplay(f"### {safe_username}'s {active_item.label}"))
+        self.add_item(ui.TextDisplay(f"# Avatar\n<@{user_id}>"))
+
+        if len(items) > 1:
+            nav_row = ui.ActionRow()
+            for item in items[:5]:
+                is_active = item.key == active_item.key
+                btn = ui.Button(
+                    label=item.label,
+                    style=discord.ButtonStyle.primary if is_active else discord.ButtonStyle.secondary,
+                    disabled=disabled,
+                )
+                if on_select is not None and not disabled:
+                    def _make_callback(target_key: str):
+                        async def _callback(interaction: discord.Interaction):
+                            await on_select(target_key, interaction)
+                        return _callback
+
+                    btn.callback = _make_callback(item.key)
+                nav_row.add_item(btn)
+            self.add_item(nav_row)
+
         self.add_item(ui.Separator())
         self.add_item(
             ui.MediaGallery(
@@ -101,26 +121,6 @@ class AvatarContainer(ui.Container):
             )
         )
 
-        other_items = [item for item in items if item.key != active_item.key]
-        if other_items:
-            self.add_item(ui.Separator())
-            action_row = ui.ActionRow()
-            for item in other_items[:5]:
-                btn = ui.Button(
-                    label=item.label,
-                    style=discord.ButtonStyle.secondary,
-                    disabled=disabled,
-                )
-                if on_select is not None and not disabled:
-                    def _make_callback(target_key: str):
-                        async def _callback(interaction: discord.Interaction):
-                            await on_select(target_key, interaction)
-                        return _callback
-
-                    btn.callback = _make_callback(item.key)
-                action_row.add_item(btn)
-            self.add_item(action_row)
-
 
 class AvatarView(ui.LayoutView):
     def __init__(
@@ -130,6 +130,7 @@ class AvatarView(ui.LayoutView):
         *,
         timeout: Optional[float] = AVATAR_VIEW_TIMEOUT,
     ):
+        self.user_id = user.id
         self.username = user.name
         self.items = build_avatar_media_items(user, member)
         self.active_key = self.items[0].key
@@ -145,6 +146,7 @@ class AvatarView(ui.LayoutView):
         self.clear_items()
         self.add_item(
             AvatarContainer(
+                user_id=self.user_id,
                 username=self.username,
                 items=self.items,
                 active_key=self.active_key,
@@ -154,6 +156,9 @@ class AvatarView(ui.LayoutView):
         )
 
     async def _select_item(self, target_key: str, interaction: discord.Interaction) -> None:
+        if target_key == self.active_key:
+            await interaction.response.defer()
+            return
         if any(item.key == target_key for item in self.items):
             self.active_key = target_key
         self._render()
@@ -281,7 +286,11 @@ class Tools(commands.Cog):
             logger.debug("Could not fetch full user profile for %s; using cached object.", target.id)
 
         view = AvatarView(profile_user, member)
-        message = await ctx.reply(view=view, mention_author=False)
+        message = await ctx.reply(
+            view=view,
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
         view.message = message
 
     @commands.hybrid_command(name="invite", aliases=["addbot", "add"])

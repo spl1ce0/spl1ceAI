@@ -143,7 +143,7 @@ class TestAvatarHelpers(unittest.TestCase):
 
 
 class TestAvatarView(unittest.IsolatedAsyncioTestCase):
-    async def test_single_avatar_card_has_no_accent_no_buttons_no_id_and_divider(self):
+    async def test_single_avatar_card_has_big_title_mention_divider_and_no_buttons(self):
         user = _make_user(user_id=42424242, name="cool_user_name", avatar_key="av1")
         view = AvatarView(user)
         container = _get_container(view)
@@ -155,9 +155,7 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
         )
 
         header = _get_header_text(container)
-        self.assertEqual(header, r"### cool\_user\_name's Avatar")
-        self.assertNotIn("—", header)
-        self.assertNotIn("42424242", header)
+        self.assertEqual(header, "# Avatar\n<@42424242>")
 
         urls = _get_gallery_urls(container)
         self.assertEqual(len(urls), 1)
@@ -167,72 +165,88 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(view.is_finished())
         self.assertTrue(len(view.to_components()) > 0)
 
-    async def test_avatar_and_banner_shows_only_inactive_grey_button(self):
-        user = _make_user(name="alice", avatar_key="global_av", banner_key="a_banner_gif")
+    async def test_avatar_and_banner_tabs_sit_above_separator_with_active_blurple_not_disabled(self):
+        user = _make_user(user_id=555, name="alice", avatar_key="global_av", banner_key="a_banner_gif")
         view = AvatarView(user)
         self.assertFalse(view.is_finished())
 
         container = _get_container(view)
         self.assertIsNone(container.accent_color)
-        self.assertEqual(_get_header_text(container), "### alice's Avatar")
-        buttons = _get_buttons(container)
-        self.assertEqual([b.label for b in buttons], ["Banner"])
-        self.assertEqual(buttons[0].style, discord.ButtonStyle.secondary)
-        self.assertFalse(buttons[0].disabled)
+        self.assertEqual(
+            [type(c) for c in container.children],
+            [
+                discord.ui.TextDisplay,
+                discord.ui.ActionRow,
+                discord.ui.Separator,
+                discord.ui.MediaGallery,
+            ],
+        )
+        self.assertEqual(_get_header_text(container), "# Avatar\n<@555>")
 
-        # Click "Banner" -> Banner is shown and only "Avatar" button appears
+        buttons = _get_buttons(container)
+        self.assertEqual([b.label for b in buttons], ["Avatar", "Banner"])
+        self.assertEqual(buttons[0].style, discord.ButtonStyle.primary)
+        self.assertEqual(buttons[1].style, discord.ButtonStyle.secondary)
+        self.assertFalse(buttons[0].disabled)
+        self.assertFalse(buttons[1].disabled)
+
+        # Clicking the already-active blurple tab defers cleanly without re-editing
+        same_tab_interaction = MagicMock(spec=discord.Interaction)
+        same_tab_interaction.response = MagicMock()
+        same_tab_interaction.response.defer = AsyncMock()
+        same_tab_interaction.response.edit_message = AsyncMock()
+        await buttons[0].callback(same_tab_interaction)
+        same_tab_interaction.response.defer.assert_awaited_once()
+        same_tab_interaction.response.edit_message.assert_not_called()
+
+        # Click "Banner" -> Banner becomes blurple (active, not disabled) and Avatar becomes grey
         interaction = MagicMock(spec=discord.Interaction)
         interaction.response = MagicMock()
         interaction.response.edit_message = AsyncMock()
-        await buttons[0].callback(interaction)
+        await buttons[1].callback(interaction)
 
         interaction.response.edit_message.assert_awaited_once_with(view=view)
         updated = _get_container(view)
-        self.assertEqual(_get_header_text(updated), "### alice's Banner")
+        self.assertEqual(_get_header_text(updated), "# Avatar\n<@555>")
         self.assertTrue(_get_gallery_urls(updated)[0].endswith("/a_banner_gif.gif?size=4096"))
         updated_buttons = _get_buttons(updated)
-        self.assertEqual([b.label for b in updated_buttons], ["Avatar"])
+        self.assertEqual([b.label for b in updated_buttons], ["Avatar", "Banner"])
         self.assertEqual(updated_buttons[0].style, discord.ButtonStyle.secondary)
+        self.assertEqual(updated_buttons[1].style, discord.ButtonStyle.primary)
         self.assertFalse(updated_buttons[0].disabled)
-
-        # Click "Avatar" -> back to Avatar and only "Banner" button appears
-        interaction2 = MagicMock(spec=discord.Interaction)
-        interaction2.response = MagicMock()
-        interaction2.response.edit_message = AsyncMock()
-        await updated_buttons[0].callback(interaction2)
-
-        updated2 = _get_container(view)
-        self.assertEqual(_get_header_text(updated2), "### alice's Avatar")
-        self.assertEqual([b.label for b in _get_buttons(updated2)], ["Banner"])
+        self.assertFalse(updated_buttons[1].disabled)
 
         view.stop()
 
-    async def test_multi_media_toggle_hides_current_view_button_and_keeps_all_grey(self):
-        user = _make_user(name="alice", avatar_key="global_av", banner_key="a_banner_gif")
-        member = _make_member(name="alice", avatar_key="global_av", guild_avatar_key="server_av")
+    async def test_multi_media_tabs_switch_across_server_global_and_banner(self):
+        user = _make_user(user_id=777, name="alice", avatar_key="global_av", banner_key="a_banner_gif")
+        member = _make_member(user_id=777, name="alice", avatar_key="global_av", guild_avatar_key="server_av")
         view = AvatarView(user, member)
 
         container = _get_container(view)
-        self.assertEqual(_get_header_text(container), "### alice's Server Avatar")
         self.assertTrue(_get_gallery_urls(container)[0].endswith("/server_av.png?size=4096"))
 
         buttons = _get_buttons(container)
-        self.assertEqual([b.label for b in buttons], ["Global Avatar", "Banner"])
-        self.assertTrue(all(b.style == discord.ButtonStyle.secondary for b in buttons))
+        self.assertEqual([b.label for b in buttons], ["Server Avatar", "Global Avatar", "Banner"])
+        self.assertEqual(
+            [b.style for b in buttons],
+            [discord.ButtonStyle.primary, discord.ButtonStyle.secondary, discord.ButtonStyle.secondary],
+        )
         self.assertTrue(all(not b.disabled for b in buttons))
 
         # Click "Global Avatar"
         interaction = MagicMock(spec=discord.Interaction)
         interaction.response = MagicMock()
         interaction.response.edit_message = AsyncMock()
-        await buttons[0].callback(interaction)
+        await buttons[1].callback(interaction)
 
         updated = _get_container(view)
-        self.assertEqual(_get_header_text(updated), "### alice's Global Avatar")
         self.assertTrue(_get_gallery_urls(updated)[0].endswith("/global_av.png?size=4096"))
         updated_buttons = _get_buttons(updated)
-        self.assertEqual([b.label for b in updated_buttons], ["Server Avatar", "Banner"])
-        self.assertTrue(all(b.style == discord.ButtonStyle.secondary for b in updated_buttons))
+        self.assertEqual(
+            [b.style for b in updated_buttons],
+            [discord.ButtonStyle.secondary, discord.ButtonStyle.primary, discord.ButtonStyle.secondary],
+        )
 
         view.stop()
 
@@ -247,7 +261,7 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
 
         msg.edit.assert_awaited_once_with(view=view)
         buttons = _get_buttons(_get_container(view))
-        self.assertEqual([b.label for b in buttons], ["Banner"])
+        self.assertEqual([b.label for b in buttons], ["Avatar", "Banner"])
         self.assertTrue(all(b.disabled for b in buttons))
         view.stop()
 
@@ -263,7 +277,7 @@ class TestAvatarCommand(unittest.IsolatedAsyncioTestCase):
         check_names = [getattr(c, "__qualname__", "") for c in cmd.checks]
         self.assertFalse(any("guild_only" in n for n in check_names))
 
-    async def test_command_works_in_dm_for_author_and_external_user(self):
+    async def test_command_works_in_dm_and_disables_mention_pings(self):
         author = _make_user(user_id=100, name="dm_user", avatar_key="dm_av")
         fetched = _make_user(
             user_id=100,
@@ -287,11 +301,17 @@ class TestAvatarCommand(unittest.IsolatedAsyncioTestCase):
         ctx.defer.assert_awaited_once()
         bot.fetch_user.assert_awaited_once_with(100)
         ctx.reply.assert_awaited_once()
-        sent_view = ctx.reply.await_args.kwargs["view"]
+        kwargs = ctx.reply.await_args.kwargs
+        sent_view = kwargs["view"]
         self.assertIsInstance(sent_view, AvatarView)
         self.assertEqual(sent_view.message, sent_msg)
         self.assertEqual([i.key for i in sent_view.items], ["global_avatar", "banner"])
         self.assertIsNone(_get_container(sent_view).accent_color)
+        allowed = kwargs["allowed_mentions"]
+        self.assertIsInstance(allowed, discord.AllowedMentions)
+        self.assertFalse(allowed.users)
+        self.assertFalse(allowed.roles)
+        self.assertFalse(allowed.everyone)
         sent_view.stop()
 
     async def test_command_in_guild_fetches_uncached_member_and_profile(self):
