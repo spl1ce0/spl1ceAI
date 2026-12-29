@@ -36,21 +36,6 @@ def _asset_max_url(asset: discord.Asset, *, is_default: bool = False) -> str:
         return asset.url
 
 
-def resolve_profile_accent_color(
-    user: Union[discord.User, discord.Member],
-    member: Optional[discord.Member] = None,
-) -> Optional[discord.Color]:
-    """Resolves card accent color from the user's profile accent, falling back to role color."""
-    accent = getattr(user, "accent_color", None)
-    if accent is not None:
-        return accent
-    if member is not None:
-        role_color = getattr(member, "color", None)
-        if role_color is not None and role_color != discord.Color.default():
-            return role_color
-    return None
-
-
 def build_avatar_media_items(
     user: Union[discord.User, discord.Member],
     member: Optional[discord.Member] = None,
@@ -98,34 +83,33 @@ class AvatarContainer(ui.Container):
         items: list[AvatarMediaItem],
         active_key: str,
         *,
-        accent_color: Optional[discord.Color] = None,
         on_select: Optional[Callable[[str, discord.Interaction], Awaitable[None]]] = None,
         disabled: bool = False,
     ):
         super().__init__()
-        if accent_color is not None:
-            self.accent_color = accent_color
 
         active_item = next((item for item in items if item.key == active_key), items[0])
         safe_username = discord.utils.escape_markdown(username)
-        self.add_item(ui.TextDisplay(f"### {safe_username}\n-# {active_item.label}"))
+        self.add_item(ui.TextDisplay(f"### {safe_username}'s {active_item.label}"))
+        self.add_item(ui.Separator())
         self.add_item(
             ui.MediaGallery(
                 discord.MediaGalleryItem(
                     media=active_item.url,
-                    description=f"{username} - {active_item.label}",
+                    description=f"{username}'s {active_item.label}",
                 )
             )
         )
 
-        if len(items) > 1:
+        other_items = [item for item in items if item.key != active_item.key]
+        if other_items:
+            self.add_item(ui.Separator())
             action_row = ui.ActionRow()
-            for item in items[:5]:
-                is_active = item.key == active_item.key
+            for item in other_items[:5]:
                 btn = ui.Button(
                     label=item.label,
-                    style=discord.ButtonStyle.primary if is_active else discord.ButtonStyle.secondary,
-                    disabled=disabled or is_active,
+                    style=discord.ButtonStyle.secondary,
+                    disabled=disabled,
                 )
                 if on_select is not None and not disabled:
                     def _make_callback(target_key: str):
@@ -149,7 +133,6 @@ class AvatarView(ui.LayoutView):
         self.username = user.name
         self.items = build_avatar_media_items(user, member)
         self.active_key = self.items[0].key
-        self.accent_color = resolve_profile_accent_color(user, member)
         self.message: Optional[discord.Message] = None
 
         effective_timeout = timeout if len(self.items) > 1 else None
@@ -165,7 +148,6 @@ class AvatarView(ui.LayoutView):
                 username=self.username,
                 items=self.items,
                 active_key=self.active_key,
-                accent_color=self.accent_color,
                 on_select=self._select_item,
                 disabled=disabled,
             )
@@ -284,6 +266,11 @@ class Tools(commands.Cog):
         member: Optional[discord.Member] = target if isinstance(target, discord.Member) else None
         if member is None and ctx.guild is not None:
             member = ctx.guild.get_member(target.id)
+            if member is None:
+                try:
+                    member = await ctx.guild.fetch_member(target.id)
+                except discord.HTTPException:
+                    logger.debug("User %s is not a member of guild %s.", target.id, ctx.guild.id)
 
         profile_user: Union[discord.User, discord.Member] = target
         try:
