@@ -63,13 +63,13 @@ def build_avatar_caption(
 ) -> str:
     """Formats the user caption rendered directly underneath the avatar/banner image."""
     safe_handle = discord.utils.escape_markdown(username)
-    parts = [f"<@{user_id}>", f"@{safe_handle}"]
+    top_line = f"<@{user_id}>"
     if is_bot:
-        parts.append("**Bot**")
+        top_line += " • **Bot**"
     elif guild_tag:
         safe_tag = discord.utils.escape_markdown(guild_tag)
-        parts.append(f"**{safe_tag}**")
-    return " • ".join(parts)
+        top_line += f" • **{safe_tag}**"
+    return f"{top_line}\n-# {safe_handle}"
 
 
 def build_avatar_media_items(
