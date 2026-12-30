@@ -24,7 +24,6 @@ class AvatarMediaItem:
     key: str
     label: str
     url: str
-    is_animated: bool = False
 
 
 def _asset_max_url(asset: discord.Asset, *, is_default: bool = False) -> str:
@@ -37,40 +36,40 @@ def _asset_max_url(asset: discord.Asset, *, is_default: bool = False) -> str:
         return asset.url
 
 
-def _asset_is_animated(asset: Optional[discord.Asset]) -> bool:
-    if asset is None:
-        return False
-    is_anim = getattr(asset, "is_animated", None)
-    return bool(is_anim()) if callable(is_anim) else False
-
-
-def _to_unix_ts(dt) -> Optional[int]:
-    if dt is None or not hasattr(dt, "timestamp"):
-        return None
-    return int(dt.timestamp())
+def resolve_primary_guild_tag(
+    user: Union[discord.User, discord.Member],
+    member: Optional[discord.Member] = None,
+) -> Optional[str]:
+    """Returns the user's publicly enabled server/clan tag, if any."""
+    for candidate in (user, member):
+        if candidate is None:
+            continue
+        primary_guild = getattr(candidate, "primary_guild", None)
+        if primary_guild is None:
+            continue
+        if getattr(primary_guild, "identity_enabled", False) and getattr(primary_guild, "tag", None):
+            tag = str(primary_guild.tag).strip()
+            if tag:
+                return tag
+    return None
 
 
 def build_avatar_caption(
     user_id: int,
     username: str,
-    active_item: AvatarMediaItem,
     *,
-    created_ts: Optional[int] = None,
-    joined_ts: Optional[int] = None,
     is_bot: bool = False,
+    guild_tag: Optional[str] = None,
 ) -> str:
-    """Formats the user info caption rendered directly underneath the avatar/banner image."""
+    """Formats the user caption rendered directly underneath the avatar/banner image."""
     safe_handle = username.replace("`", "")
-    header_line = f"<@{user_id}> (`{safe_handle}`)"
-    meta_parts: list[str] = []
+    line = f"<@{user_id}> (`{safe_handle}`)"
     if is_bot:
-        meta_parts.append("Bot")
-    if created_ts is not None:
-        meta_parts.append(f"Created <t:{created_ts}:D>")
-    if joined_ts is not None:
-        meta_parts.append(f"Joined <t:{joined_ts}:D>")
-    meta_parts.append("GIF" if active_item.is_animated else "PNG")
-    return f"{header_line}\n-# {' • '.join(meta_parts)}"
+        line += " • `Bot`"
+    elif guild_tag:
+        safe_tag = guild_tag.replace("`", "")
+        line += f" • `{safe_tag}`"
+    return line
 
 
 def build_avatar_media_items(
@@ -86,38 +85,16 @@ def build_avatar_media_items(
         global_avatar_asset,
         is_default=(custom_global_avatar is None),
     )
-    global_avatar_animated = _asset_is_animated(custom_global_avatar)
     server_avatar_url = _asset_max_url(server_avatar) if server_avatar is not None else None
     if server_avatar_url == global_avatar_url:
         server_avatar_url = None
 
     items: list[AvatarMediaItem] = []
     if server_avatar_url is not None:
-        items.append(
-            AvatarMediaItem(
-                key="server_avatar",
-                label="Server Avatar",
-                url=server_avatar_url,
-                is_animated=_asset_is_animated(server_avatar),
-            )
-        )
-        items.append(
-            AvatarMediaItem(
-                key="global_avatar",
-                label="Global Avatar",
-                url=global_avatar_url,
-                is_animated=global_avatar_animated,
-            )
-        )
+        items.append(AvatarMediaItem(key="server_avatar", label="Server Avatar", url=server_avatar_url))
+        items.append(AvatarMediaItem(key="global_avatar", label="Global Avatar", url=global_avatar_url))
     else:
-        items.append(
-            AvatarMediaItem(
-                key="global_avatar",
-                label="Avatar",
-                url=global_avatar_url,
-                is_animated=global_avatar_animated,
-            )
-        )
+        items.append(AvatarMediaItem(key="global_avatar", label="Avatar", url=global_avatar_url))
 
     server_banner = getattr(member, "guild_banner", None) if member is not None else None
     global_banner = getattr(user, "banner", None)
@@ -125,40 +102,12 @@ def build_avatar_media_items(
     global_banner_url = _asset_max_url(global_banner) if global_banner is not None else None
 
     if server_banner_url and global_banner_url and server_banner_url != global_banner_url:
-        items.append(
-            AvatarMediaItem(
-                key="server_banner",
-                label="Server Banner",
-                url=server_banner_url,
-                is_animated=_asset_is_animated(server_banner),
-            )
-        )
-        items.append(
-            AvatarMediaItem(
-                key="global_banner",
-                label="Global Banner",
-                url=global_banner_url,
-                is_animated=_asset_is_animated(global_banner),
-            )
-        )
+        items.append(AvatarMediaItem(key="server_banner", label="Server Banner", url=server_banner_url))
+        items.append(AvatarMediaItem(key="global_banner", label="Global Banner", url=global_banner_url))
     elif server_banner_url:
-        items.append(
-            AvatarMediaItem(
-                key="server_banner",
-                label="Server Banner",
-                url=server_banner_url,
-                is_animated=_asset_is_animated(server_banner),
-            )
-        )
+        items.append(AvatarMediaItem(key="server_banner", label="Server Banner", url=server_banner_url))
     elif global_banner_url:
-        items.append(
-            AvatarMediaItem(
-                key="banner",
-                label="Banner",
-                url=global_banner_url,
-                is_animated=_asset_is_animated(global_banner),
-            )
-        )
+        items.append(AvatarMediaItem(key="banner", label="Banner", url=global_banner_url))
 
     return items
 
@@ -171,9 +120,8 @@ class AvatarContainer(ui.Container):
         items: list[AvatarMediaItem],
         active_key: str,
         *,
-        created_ts: Optional[int] = None,
-        joined_ts: Optional[int] = None,
         is_bot: bool = False,
+        guild_tag: Optional[str] = None,
         on_select: Optional[Callable[[str, discord.Interaction], Awaitable[None]]] = None,
         disabled: bool = False,
     ):
@@ -215,10 +163,8 @@ class AvatarContainer(ui.Container):
                 build_avatar_caption(
                     user_id,
                     username,
-                    active_item,
-                    created_ts=created_ts,
-                    joined_ts=joined_ts,
                     is_bot=is_bot,
+                    guild_tag=guild_tag,
                 )
             )
         )
@@ -234,9 +180,8 @@ class AvatarView(ui.LayoutView):
     ):
         self.user_id = user.id
         self.username = user.name
-        self.created_ts = _to_unix_ts(getattr(user, "created_at", None))
-        self.joined_ts = _to_unix_ts(getattr(member, "joined_at", None)) if member is not None else None
         self.is_bot = bool(getattr(user, "bot", False))
+        self.guild_tag = resolve_primary_guild_tag(user, member)
         self.items = build_avatar_media_items(user, member)
         self.active_key = self.items[0].key
         self.message: Optional[discord.Message] = None
@@ -255,9 +200,8 @@ class AvatarView(ui.LayoutView):
                 username=self.username,
                 items=self.items,
                 active_key=self.active_key,
-                created_ts=self.created_ts,
-                joined_ts=self.joined_ts,
                 is_bot=self.is_bot,
+                guild_tag=self.guild_tag,
                 on_select=self._select_item,
                 disabled=disabled,
             )
