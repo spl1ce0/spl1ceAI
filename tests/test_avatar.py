@@ -1,3 +1,4 @@
+import datetime
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
@@ -12,6 +13,10 @@ from cogs.tools import (
 )
 
 
+CREATED_AT = datetime.datetime(2021, 5, 14, 12, 0, tzinfo=datetime.timezone.utc)
+JOINED_AT = datetime.datetime(2024, 1, 3, 18, 30, tzinfo=datetime.timezone.utc)
+
+
 def _make_user(
     *,
     user_id: int = 123456789,
@@ -19,10 +24,14 @@ def _make_user(
     avatar_key: str | None = "abcdef123456",
     banner_key: str | None = None,
     default_index: int = 2,
+    created_at: datetime.datetime | None = CREATED_AT,
+    bot: bool = False,
 ) -> MagicMock:
     user = MagicMock(spec=discord.User)
     user.id = user_id
     user.name = name
+    user.bot = bot
+    user.created_at = created_at
     user.avatar = Asset._from_avatar(None, user_id, avatar_key) if avatar_key else None
     user.default_avatar = Asset._from_default_avatar(None, default_index)
     user.display_avatar = user.avatar or user.default_avatar
@@ -40,10 +49,16 @@ def _make_member(
     guild_banner_key: str | None = None,
     banner_key: str | None = None,
     default_index: int = 2,
+    created_at: datetime.datetime | None = CREATED_AT,
+    joined_at: datetime.datetime | None = JOINED_AT,
+    bot: bool = False,
 ) -> MagicMock:
     member = MagicMock(spec=discord.Member)
     member.id = user_id
     member.name = name
+    member.bot = bot
+    member.created_at = created_at
+    member.joined_at = joined_at
     member.avatar = Asset._from_avatar(None, user_id, avatar_key) if avatar_key else None
     member.default_avatar = Asset._from_default_avatar(None, default_index)
     member.guild_avatar = (
@@ -67,9 +82,8 @@ def _get_container(view: AvatarView) -> AvatarContainer:
     return containers[0]
 
 
-def _get_header_text(container: AvatarContainer) -> str:
-    texts = [c.content for c in container.children if isinstance(c, discord.ui.TextDisplay)]
-    return "\n".join(texts)
+def _get_texts(container: AvatarContainer) -> list[str]:
+    return [c.content for c in container.children if isinstance(c, discord.ui.TextDisplay)]
 
 
 def _get_gallery_urls(container: AvatarContainer) -> list[str]:
@@ -97,17 +111,20 @@ class TestAvatarHelpers(unittest.TestCase):
         items = build_avatar_media_items(static_user)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0].label, "Avatar")
+        self.assertFalse(items[0].is_animated)
         self.assertTrue(items[0].url.endswith("/static123.png?size=4096"))
 
         anim_user = _make_user(avatar_key="a_animated999")
         anim_items = build_avatar_media_items(anim_user)
         self.assertEqual(len(anim_items), 1)
+        self.assertTrue(anim_items[0].is_animated)
         self.assertTrue(anim_items[0].url.endswith("/a_animated999.gif?size=4096"))
 
     def test_default_avatar_keeps_clean_url(self):
         user = _make_user(avatar_key=None, default_index=4)
         items = build_avatar_media_items(user)
         self.assertEqual(len(items), 1)
+        self.assertFalse(items[0].is_animated)
         self.assertEqual(items[0].url, "https://cdn.discordapp.com/embed/avatars/4.png")
 
     def test_server_avatar_global_avatar_and_banner_order(self):
@@ -143,7 +160,7 @@ class TestAvatarHelpers(unittest.TestCase):
 
 
 class TestAvatarView(unittest.IsolatedAsyncioTestCase):
-    async def test_single_avatar_card_has_big_title_mention_divider_and_no_buttons(self):
+    async def test_single_avatar_card_has_clean_title_and_caption_below_image(self):
         user = _make_user(user_id=42424242, name="cool_user_name", avatar_key="av1")
         view = AvatarView(user)
         container = _get_container(view)
@@ -151,11 +168,20 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(container.accent_color)
         self.assertEqual(
             [type(c) for c in container.children],
-            [discord.ui.TextDisplay, discord.ui.Separator, discord.ui.MediaGallery],
+            [
+                discord.ui.TextDisplay,
+                discord.ui.Separator,
+                discord.ui.MediaGallery,
+                discord.ui.TextDisplay,
+            ],
         )
 
-        header = _get_header_text(container)
-        self.assertEqual(header, "# Avatar • <@42424242>")
+        texts = _get_texts(container)
+        self.assertEqual(texts[0], "# Avatar")
+        self.assertEqual(
+            texts[1],
+            f"<@42424242> (`cool_user_name`)\n-# Created <t:{int(CREATED_AT.timestamp())}:D> • PNG",
+        )
 
         urls = _get_gallery_urls(container)
         self.assertEqual(len(urls), 1)
@@ -165,9 +191,10 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(view.is_finished())
         self.assertTrue(len(view.to_components()) > 0)
 
-    async def test_avatar_and_banner_tabs_sit_above_separator_with_active_blurple_not_disabled(self):
+    async def test_avatar_and_banner_tabs_and_caption_format_update_on_switch(self):
         user = _make_user(user_id=555, name="alice", avatar_key="global_av", banner_key="a_banner_gif")
-        view = AvatarView(user)
+        member = _make_member(user_id=555, name="alice", avatar_key="global_av")
+        view = AvatarView(user, member)
         self.assertFalse(view.is_finished())
 
         container = _get_container(view)
@@ -179,9 +206,19 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
                 discord.ui.ActionRow,
                 discord.ui.Separator,
                 discord.ui.MediaGallery,
+                discord.ui.TextDisplay,
             ],
         )
-        self.assertEqual(_get_header_text(container), "# Avatar • <@555>")
+        texts = _get_texts(container)
+        self.assertEqual(texts[0], "# Avatar")
+        self.assertEqual(
+            texts[1],
+            (
+                "<@555> (`alice`)\n"
+                f"-# Created <t:{int(CREATED_AT.timestamp())}:D>"
+                f" • Joined <t:{int(JOINED_AT.timestamp())}:D> • PNG"
+            ),
+        )
 
         buttons = _get_buttons(container)
         self.assertEqual([b.label for b in buttons], ["Avatar", "Banner"])
@@ -199,7 +236,7 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
         same_tab_interaction.response.defer.assert_awaited_once()
         same_tab_interaction.response.edit_message.assert_not_called()
 
-        # Click "Banner" -> Banner becomes blurple (active, not disabled) and Avatar becomes grey
+        # Click "Banner" -> Banner becomes blurple, caption switches from PNG to GIF
         interaction = MagicMock(spec=discord.Interaction)
         interaction.response = MagicMock()
         interaction.response.edit_message = AsyncMock()
@@ -207,16 +244,23 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
 
         interaction.response.edit_message.assert_awaited_once_with(view=view)
         updated = _get_container(view)
-        self.assertEqual(_get_header_text(updated), "# Avatar • <@555>")
+        updated_texts = _get_texts(updated)
+        self.assertEqual(updated_texts[0], "# Avatar")
+        self.assertTrue(updated_texts[1].endswith(" • GIF"))
         self.assertTrue(_get_gallery_urls(updated)[0].endswith("/a_banner_gif.gif?size=4096"))
         updated_buttons = _get_buttons(updated)
-        self.assertEqual([b.label for b in updated_buttons], ["Avatar", "Banner"])
         self.assertEqual(updated_buttons[0].style, discord.ButtonStyle.secondary)
         self.assertEqual(updated_buttons[1].style, discord.ButtonStyle.primary)
         self.assertFalse(updated_buttons[0].disabled)
         self.assertFalse(updated_buttons[1].disabled)
 
         view.stop()
+
+    async def test_bot_badge_included_in_caption(self):
+        bot_user = _make_user(user_id=888, name="spl1ceai", avatar_key="bot_av", bot=True)
+        view = AvatarView(bot_user)
+        caption = _get_texts(_get_container(view))[1]
+        self.assertIn("-# Bot • Created ", caption)
 
     async def test_multi_media_tabs_switch_across_server_global_and_banner(self):
         user = _make_user(user_id=777, name="alice", avatar_key="global_av", banner_key="a_banner_gif")
