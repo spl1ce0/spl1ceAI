@@ -39,7 +39,7 @@ def _asset_max_url(asset: discord.Asset, *, is_default: bool = False) -> str:
 def build_avatar_caption(user_id: int, username: str) -> str:
     """Formats the user caption rendered directly underneath the avatar/banner image."""
     safe_handle = discord.utils.escape_markdown(username)
-    return f"<@{user_id}> • **{safe_handle}**"
+    return f"<@{user_id}>\n{safe_handle}"
 
 
 def build_avatar_media_items(
