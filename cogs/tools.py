@@ -36,40 +36,10 @@ def _asset_max_url(asset: discord.Asset, *, is_default: bool = False) -> str:
         return asset.url
 
 
-def resolve_primary_guild_tag(
-    user: Union[discord.User, discord.Member],
-    member: Optional[discord.Member] = None,
-) -> Optional[str]:
-    """Returns the user's publicly enabled server/clan tag, if any."""
-    for candidate in (user, member):
-        if candidate is None:
-            continue
-        primary_guild = getattr(candidate, "primary_guild", None)
-        if primary_guild is None:
-            continue
-        if getattr(primary_guild, "identity_enabled", False) and getattr(primary_guild, "tag", None):
-            tag = str(primary_guild.tag).strip()
-            if tag:
-                return tag
-    return None
-
-
-def build_avatar_caption(
-    user_id: int,
-    username: str,
-    *,
-    is_bot: bool = False,
-    guild_tag: Optional[str] = None,
-) -> str:
+def build_avatar_caption(user_id: int, username: str) -> str:
     """Formats the user caption rendered directly underneath the avatar/banner image."""
     safe_handle = discord.utils.escape_markdown(username)
-    top_line = f"<@{user_id}>"
-    if is_bot:
-        top_line += " • **Bot**"
-    elif guild_tag:
-        safe_tag = discord.utils.escape_markdown(guild_tag)
-        top_line += f" • **{safe_tag}**"
-    return f"{top_line}\n-# {safe_handle}"
+    return f"<@{user_id}> • **{safe_handle}**"
 
 
 def build_avatar_media_items(
@@ -120,8 +90,6 @@ class AvatarContainer(ui.Container):
         items: list[AvatarMediaItem],
         active_key: str,
         *,
-        is_bot: bool = False,
-        guild_tag: Optional[str] = None,
         on_select: Optional[Callable[[str, discord.Interaction], Awaitable[None]]] = None,
         disabled: bool = False,
     ):
@@ -158,16 +126,7 @@ class AvatarContainer(ui.Container):
                 )
             )
         )
-        self.add_item(
-            ui.TextDisplay(
-                build_avatar_caption(
-                    user_id,
-                    username,
-                    is_bot=is_bot,
-                    guild_tag=guild_tag,
-                )
-            )
-        )
+        self.add_item(ui.TextDisplay(build_avatar_caption(user_id, username)))
 
 
 class AvatarView(ui.LayoutView):
@@ -180,8 +139,6 @@ class AvatarView(ui.LayoutView):
     ):
         self.user_id = user.id
         self.username = user.name
-        self.is_bot = bool(getattr(user, "bot", False))
-        self.guild_tag = resolve_primary_guild_tag(user, member)
         self.items = build_avatar_media_items(user, member)
         self.active_key = self.items[0].key
         self.message: Optional[discord.Message] = None
@@ -200,8 +157,6 @@ class AvatarView(ui.LayoutView):
                 username=self.username,
                 items=self.items,
                 active_key=self.active_key,
-                is_bot=self.is_bot,
-                guild_tag=self.guild_tag,
                 on_select=self._select_item,
                 disabled=disabled,
             )
