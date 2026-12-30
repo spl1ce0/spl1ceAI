@@ -193,7 +193,7 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
 
         texts = _get_texts(container)
         self.assertEqual(texts[0], "# Avatar")
-        self.assertEqual(texts[1], "<@42424242> (`cool_user_name`)")
+        self.assertEqual(texts[1], r"<@42424242> • @cool\_user\_name")
 
         urls = _get_gallery_urls(container)
         self.assertEqual(len(urls), 1)
@@ -206,11 +206,11 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
     async def test_caption_shows_server_tag_or_bot_instead_of_tag(self):
         tagged_user = _make_user(user_id=111, name="robins", avatar_key="av1", guild_tag="niri")
         tagged_view = AvatarView(tagged_user)
-        self.assertEqual(_get_texts(_get_container(tagged_view))[1], "<@111> (`robins`) • `niri`")
+        self.assertEqual(_get_texts(_get_container(tagged_view))[1], "<@111> • @robins • **niri**")
 
         bot_user = _make_user(user_id=222, name="spl1ceai", avatar_key="bot_av", bot=True, guild_tag="ignored")
         bot_view = AvatarView(bot_user)
-        self.assertEqual(_get_texts(_get_container(bot_view))[1], "<@222> (`spl1ceai`) • `Bot`")
+        self.assertEqual(_get_texts(_get_container(bot_view))[1], "<@222> • @spl1ceai • **Bot**")
 
     async def test_avatar_and_banner_tabs_switch_cleanly_above_separator(self):
         user = _make_user(
@@ -237,7 +237,7 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
         )
         texts = _get_texts(container)
         self.assertEqual(texts[0], "# Avatar")
-        self.assertEqual(texts[1], "<@555> (`alice`) • `niri`")
+        self.assertEqual(texts[1], "<@555> • @alice • **niri**")
 
         buttons = _get_buttons(container)
         self.assertEqual([b.label for b in buttons], ["Avatar", "Banner"])
@@ -265,7 +265,7 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
         updated = _get_container(view)
         updated_texts = _get_texts(updated)
         self.assertEqual(updated_texts[0], "# Avatar")
-        self.assertEqual(updated_texts[1], "<@555> (`alice`) • `niri`")
+        self.assertEqual(updated_texts[1], "<@555> • @alice • **niri**")
         self.assertTrue(_get_gallery_urls(updated)[0].endswith("/a_banner_gif.gif?size=4096"))
         updated_buttons = _get_buttons(updated)
         self.assertEqual(updated_buttons[0].style, discord.ButtonStyle.secondary)
