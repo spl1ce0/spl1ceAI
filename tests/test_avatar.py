@@ -160,7 +160,7 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
 
         texts = _get_texts(container)
         self.assertEqual(texts[0], "# Avatar")
-        self.assertEqual(texts[1], "<@42424242>\n" + r"cool\_user\_name")
+        self.assertEqual(texts[1], r"<@42424242> • cool\_user\_name")
 
         urls = _get_gallery_urls(container)
         self.assertEqual(len(urls), 1)
@@ -194,7 +194,7 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
         )
         texts = _get_texts(container)
         self.assertEqual(texts[0], "# Avatar")
-        self.assertEqual(texts[1], "<@555>\nalice")
+        self.assertEqual(texts[1], "<@555> • alice")
 
         buttons = _get_buttons(container)
         self.assertEqual([b.label for b in buttons], ["Avatar", "Banner"])
@@ -222,7 +222,7 @@ class TestAvatarView(unittest.IsolatedAsyncioTestCase):
         updated = _get_container(view)
         updated_texts = _get_texts(updated)
         self.assertEqual(updated_texts[0], "# Avatar")
-        self.assertEqual(updated_texts[1], "<@555>\nalice")
+        self.assertEqual(updated_texts[1], "<@555> • alice")
         self.assertTrue(_get_gallery_urls(updated)[0].endswith("/a_banner_gif.gif?size=4096"))
         updated_buttons = _get_buttons(updated)
         self.assertEqual(updated_buttons[0].style, discord.ButtonStyle.secondary)
