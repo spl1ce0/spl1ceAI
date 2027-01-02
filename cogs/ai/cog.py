@@ -666,9 +666,8 @@ class AI(commands.Cog):
             except Exception:
                 pass
 
-        # 4. In chatbot channel or summoned channel: respond if mentioned, replied to, or a Discord voice message
-        is_voice_message = self._is_voice_message(message)
-        if is_mentioned or is_reply_to_bot or is_voice_message:
+        # 4. In chatbot channel or summoned channel: respond if mentioned or replied to
+        if is_mentioned or is_reply_to_bot:
             return True, is_summoned, is_chatbot_channel
 
         return False, is_summoned, is_chatbot_channel

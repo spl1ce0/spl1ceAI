@@ -412,7 +412,7 @@ class TestAudioGatingAndCog(unittest.IsolatedAsyncioTestCase):
         log_kwargs = cog.bot.db_manager.log_ai_transaction.await_args.kwargs
         self.assertEqual(log_kwargs["trigger_type"], "ask_audio")
 
-    async def test_discord_voice_message_triggers_in_chatbot_channel_and_sends_ogg(self):
+    async def test_discord_voice_message_requires_explicit_trigger_and_sends_ogg(self):
         import discord
 
         class _AsyncTyping:
@@ -433,7 +433,7 @@ class TestAudioGatingAndCog(unittest.IsolatedAsyncioTestCase):
                 log_ai_transaction=AsyncMock(),
             ),
         )
-        cog.active_summons = {}
+        cog.active_summons = {20: {"expiry": 9999999999, "tokens": 0}}
         cog.warning_counters = {}
         cog._get_chat_history = AsyncMock(return_value=[])
         cog.model_manager = SimpleNamespace(execute=AsyncMock(return_value=AIResponse("Heard your voice note!")))
@@ -443,7 +443,19 @@ class TestAudioGatingAndCog(unittest.IsolatedAsyncioTestCase):
         voice_att = audio_attachment(20, filename="voice-message.ogg", content_type="audio/ogg", payload=ogg_bytes)
         voice_att.duration = 4.0
 
-        def _make_voice_msg(channel_id):
+        def _make_voice_msg(channel_id, *, reply_author_id=None, mentioned=False):
+            reference = None
+            msg_type = discord.MessageType.default
+            if reply_author_id is not None:
+                ref_msg = SimpleNamespace(
+                    id=50,
+                    content="How can I help?",
+                    author=SimpleNamespace(id=reply_author_id, display_name="spl1ceAI", bot=(reply_author_id == 999)),
+                    attachments=[],
+                    reference=None,
+                )
+                reference = SimpleNamespace(message_id=50, resolved=ref_msg)
+                msg_type = discord.MessageType.reply
             msg = SimpleNamespace(
                 id=77,
                 content="",
@@ -451,26 +463,47 @@ class TestAudioGatingAndCog(unittest.IsolatedAsyncioTestCase):
                 guild=SimpleNamespace(id=1, self_role=None, get_member=lambda uid: None),
                 channel=SimpleNamespace(id=channel_id, typing=lambda: _AsyncTyping()),
                 attachments=[voice_att],
-                mentions=[],
+                mentions=[cog.bot.user] if mentioned else [],
                 role_mentions=[],
-                reference=None,
-                type=discord.MessageType.default,
+                reference=reference,
+                type=msg_type,
                 flags=SimpleNamespace(voice=True),
                 is_system=lambda: False,
             )
             return msg
 
-        # Auto-triggers in configured chatbot channel without @mention
+        # Unprompted voice message in configured chatbot channel does NOT trigger
         should_in_cbc, _, is_cbc = await cog._parse_message_triggers(_make_voice_msg(10))
-        self.assertTrue(should_in_cbc)
+        self.assertFalse(should_in_cbc)
         self.assertTrue(is_cbc)
 
-        # Does NOT trigger in non-chatbot channels
-        should_outside, _, _ = await cog._parse_message_triggers(_make_voice_msg(99))
+        # Unprompted voice message in actively summoned channel does NOT trigger
+        should_in_summon, is_summoned, _ = await cog._parse_message_triggers(_make_voice_msg(20))
+        self.assertFalse(should_in_summon)
+        self.assertTrue(is_summoned)
+
+        # Voice message replying to another human in a chatbot channel does NOT trigger
+        should_human_reply, _, is_cbc = await cog._parse_message_triggers(_make_voice_msg(10, reply_author_id=2))
+        self.assertFalse(should_human_reply)
+        self.assertTrue(is_cbc)
+
+        # Voice message replying to the bot in a chatbot channel DOES trigger
+        reply_to_bot_msg = _make_voice_msg(10, reply_author_id=999)
+        should_bot_reply, _, is_cbc = await cog._parse_message_triggers(reply_to_bot_msg)
+        self.assertTrue(should_bot_reply)
+        self.assertTrue(is_cbc)
+
+        # Voice message mentioning the bot in a chatbot channel DOES trigger
+        should_mentioned, _, is_cbc = await cog._parse_message_triggers(_make_voice_msg(10, mentioned=True))
+        self.assertTrue(should_mentioned)
+        self.assertTrue(is_cbc)
+
+        # Voice message replying to the bot outside chatbot/summon channels does NOT trigger
+        should_outside, _, _ = await cog._parse_message_triggers(_make_voice_msg(99, reply_author_id=999))
         self.assertFalse(should_outside)
 
-        # Sends audio/ogg bytes + non-empty voice prompt to model
-        await cog._generate_message_reply(_make_voice_msg(10), guild_id=1, channel_id=10, trigger_type="cbc")
+        # Sends audio/ogg bytes + non-empty voice prompt to model when triggered via reply
+        await cog._generate_message_reply(reply_to_bot_msg, guild_id=1, channel_id=10, trigger_type="cbc")
         voice_att.read.assert_awaited_once()
         sent_contents = cog.model_manager.execute.await_args.args[1]
         audio_items = [item for item in sent_contents if is_audio_item(item)]
